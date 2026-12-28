@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "rschunk"
-version = "0.1.0"
+version = "0.1.1"
 description = "High-performance Pre-LLM Privacy Sanitizer & Text Chunking Engine built in Rust (PyO3 + Rayon)"
 readme = "README.md"
 license = "MIT"

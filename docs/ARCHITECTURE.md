@@ -1,4 +1,4 @@
-# Architecture — `rschunk` v0.1.0
+# Architecture — `rschunk` v0.1.1
 
 This document describes the core architectural design, trade-offs, and known limitations of `rschunk`.
 
@@ -23,20 +23,21 @@ Python remains the dominant orchestration language for ML/data pipelines. PyO3 e
 - Threads share read-only compiled regex automata (`LazyLock<RegexSet>` / `LazyLock<[RedactionRule; 5]>`) with zero duplication.
 - There is no process-spawn cost, no copy-on-write page divergence, and no `pickle` IPC serialization between workers.
 
-Rayon's global thread pool is configurable via `RAYON_NUM_THREADS` prior to the first parallel call. Creating per-call custom pools was intentionally omitted in v0.1.0 to keep resource usage predictable and avoid pool-thrashing.
+Rayon's global thread pool is configurable via `RAYON_NUM_THREADS` prior to the first parallel call. Creating per-call custom pools was intentionally omitted in v0.1.x to keep resource usage predictable and avoid pool-thrashing.
 
-## 4. Why Streaming + Dual Batch Limits (`batch_size` & `max_batch_bytes`)?
+## 4. Why Streaming + Bounded Batch Limits?
 
 Loading an entire multi-GB JSONL dump into memory fails quickly on constrained nodes. `process_jsonl_file` streams input through a 1 MiB `BufReader`, accumulates lines into a single reusable contiguous `String` arena (`batch_data`) plus offset tuples (`batch_meta`), processes each batch in parallel on Rayon, and writes serialized chunk bytes sequentially through a 1 MiB `BufWriter`.
 
-Flushing triggers when **either**:
+Flushing triggers when **any** of these limits is reached:
 
-1. `batch_meta.len() >= batch_size` (default: `4096` documents), **or**
-2. `batch_data.len() >= max_batch_bytes` (default: `8 MiB` raw input bytes).
+1. `batch_meta.len() >= batch_size` (default: `4096` documents),
+2. `batch_data.len() >= max_batch_bytes` (default: `8 MiB` raw input bytes), **or**
+3. aggregate estimated output bytes `>= 4 × max_batch_bytes` (default: `32 MiB`).
 
-When a single document exceeds `max_batch_bytes`, it is processed alone as a one-item batch. After oversized records, both `line_buf` and `batch_data` shrink back toward configured bounds so one anomalous line cannot permanently bloat resident memory.
+Single lines exceeding `max_line_bytes` (default: `64 MiB`) fail fast with `ValueError`. Single lines exceeding `max_batch_bytes` or high-amplification thresholds bypass micro-batch buffering and stream directly to `BufWriter`. After oversized records, both `line_buf` and `batch_data` shrink back toward configured bounds so one anomalous line cannot permanently bloat resident memory.
 
-**Memory bound:** Peak memory is bounded by the batch budget *plus* Rayon per-batch output buffers and the size of the largest single record. If a single input document is 500 MB, processing it requires memory proportional to that single document (it is not strictly O(1) for unbounded line lengths).
+**Memory bound:** Peak memory is bounded by the batch budgets *plus* Rayon per-batch output buffers and the largest single record (up to `max_line_bytes`). Note that the aggregate output budget is heuristic: extreme redaction expansion on very short tokens can slightly exceed the estimate.
 
 ## 5. Why `Cow` Borrowing & Zero-DOM `serde` Deserialization?
 
@@ -64,7 +65,7 @@ On Linux `fork()`, worker processes initially share parent interpreter and modul
 ## 9. Known Architectural Limitations
 
 - **Pattern-based redaction only:** Regex rules detect structured tokens (JWT, supported API key prefixes, email, valid-octet IPv4, separated/international phone numbers). They do **not** detect names, addresses, SSNs, credit cards, IPv6, arbitrary unknown secret formats, or unformatted 10-digit phone numbers. `rschunk` is a fast pre-filter layer — **not** a standalone privacy or regulatory compliance guarantee (e.g., GDPR/HIPAA).
-- **No lookaround:** Rust `regex` forbids lookahead/lookbehind to guarantee linear-time execution, so 5-octet strings like `1.2.3.4.5` partially match `1.2.3.4`.
+- **Explicit boundary checks (no lookaround):** Rust `regex` forbids lookahead/lookbehind to guarantee linear-time execution, so `src/redactor.rs` validates ASCII-alphanumeric and dotted-digit (`<digit>.` / `.<digit>`) boundaries explicitly in Rust after matching (rejecting `v1.2.3.4`, `1.2.3.4.5`, and `fooAKIA...bar` while catching `host_192.168.10.42` and `aws_AKIA...`).
 - **Scalar-value character chunking:** `mode="chars"` slices Unicode scalar values (`char`), matching Python `len(str)` and slicing semantics rather than UAX #29 grapheme clusters. Combining marks or ZWJ emoji sequences may split across chunk boundaries.
 - **Single-thread reader/writer & batch ordering barrier:** Preserving deterministic output order requires reading and writing sequentially and synchronizing at batch boundaries. On fast 20-core CPUs, this limits scaling past ~8–16 threads.
-- **No streaming compression / remote object stores:** Only local UTF-8 JSONL files and in-memory Python `list[str]` batches are supported in v0.1.0.
+- **No streaming compression / remote object stores:** Only local UTF-8 JSONL files and in-memory Python `list[str]` batches are supported in v0.1.x.

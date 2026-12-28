@@ -1,4 +1,4 @@
-# Benchmark Methodology — `rschunk` v0.1.0
+# Benchmark Methodology — `rschunk` (`v0.1.0` Matrix & `v0.1.1` Gate)
 
 ## 1. Objectives
 

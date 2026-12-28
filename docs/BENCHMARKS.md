@@ -1,12 +1,15 @@
-# Benchmarks — `rschunk` v0.1.0
+# Benchmarks — `rschunk` (`v0.1.0` Baseline & `v0.1.1` Gate)
 
 **Environment:** `13th Gen Intel(R) Core(TM) i7-13700H` (20 logical cores: 6 P-cores / 12 HT + 8 E-cores), `7.6 GiB` WSL2 RAM, Linux `6.6.87.2-microsoft-standard-WSL2`, Rust `1.101.0` (`opt-level=3`, `lto="thin"`, `codegen-units=1`, `strip="symbols"`), Python `3.12.3`, `orjson 3.13.0`, `psutil 7.2.2`.
 **Workload:** `chunk_size=160` chars, `overlap=32` chars, `mode="chars"`, `batch_size=4096`, `max_batch_bytes=8,388,608` (8 MiB).
-**Raw artifacts:** [`benchmarks/results.json`](../benchmarks/results.json), [`benchmarks/results.csv`](../benchmarks/results.csv), [`benchmarks/redaction_eval.json`](../benchmarks/redaction_eval.json).
+**Raw artifacts:** [`benchmarks/results.json`](../benchmarks/results.json) and [`benchmarks/results.csv`](../benchmarks/results.csv) contain the **historical `v0.1.0` full matrix** (Small/Medium/Large/Stress/CPU scaling). [`benchmarks/redaction_eval.json`](../benchmarks/redaction_eval.json) contains the **`v0.1.1` 44-case synthetic regression evaluation**.
+
+> [!NOTE]
+> Sections 1–6 report **historical `v0.1.0` measurements** (including 1.02 GB, 5.00 GB, and the `RAYON_NUM_THREADS` scaling sweep). Section 8 reports the **`v0.1.1` remediation regression gate** (Small 34.04 MB & Medium 340.42 MB only; Large/Stress were **not** re-run for `v0.1.1`).
 
 ---
 
-## 1. Small Corpus (34.04 MB — 120,000 Unique AG News Docs, ext4)
+## 1. Historical `v0.1.0` — Small Corpus (34.04 MB — 120,000 Unique AG News Docs, ext4)
 
 All 6 engines ran `warmup=1`, `runs=10` in isolated subprocesses. **All 6 engines produced byte-for-byte identical output** (`261,711` chunks, `51,618` redactions, `70,843,784` bytes, SHA-256 `544d0cd91aad1900e7df17f28029a71dd1e80eccb5f669e418aa8c525ef3429d`).
 
@@ -30,7 +33,7 @@ All 6 engines ran `warmup=1`, `runs=10` in isolated subprocesses. **All 6 engine
 
 ---
 
-## 2. Layer Breakdown (34.04 MB, 120,000 Unique Docs, ext4)
+## 2. Historical `v0.1.0` — Layer Breakdown (34.04 MB, 120,000 Unique Docs, ext4)
 
 Separating compute, FFI marshaling, cold-start, and steady-state streaming (10 runs unless noted):
 
@@ -46,7 +49,7 @@ Separating compute, FFI marshaling, cold-start, and steady-state streaming (10 r
 
 ---
 
-## 3. Medium Corpus (340.42 MB — 10× Replicated, 1,200,000 Docs, ext4)
+## 3. Historical `v0.1.0` — Medium Corpus (340.42 MB — 10× Replicated, 1,200,000 Docs, ext4)
 
 *Replicated corpus — not 1.2M unique documents.* **All 6 engines matched byte-for-byte** (`2,617,110` chunks, `711,060,007` output bytes, SHA-256 `67c5fea98c1243994cfffd4a6da7b82ce64c82d568674f12a7c72b2e84607e43`).
 
@@ -63,7 +66,7 @@ Notably, **even single-threaded `rschunk` (`6.320s`, `69.2 MB` PSS) outperformed
 
 ---
 
-## 4. CPU Scaling Sweep (Medium 340.42 MB, ext4, 5 Runs Each)
+## 4. Historical `v0.1.0` — CPU Scaling Sweep (Medium 340.42 MB, ext4, 5 Runs Each)
 
 | `RAYON_NUM_THREADS` | Median (s) | Docs/s | MB/s | Speedup vs 1T Rust | Peak PSS (MB) |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -80,7 +83,7 @@ Notably, **even single-threaded `rschunk` (`6.320s`, `69.2 MB` PSS) outperformed
 
 ---
 
-## 5. Large (1.02 GB) & Stress (5.00 GB) Scaling (NTFS via WSL2 9p `/mnt/f`)
+## 5. Historical `v0.1.0` — Large (1.02 GB) & Stress (5.00 GB) Scaling (NTFS via WSL2 9p `/mnt/f`)
 
 *Replicated corpora (30× and 147× Small) — run on `/mnt/f` to preserve host `C:` free disk space (`4.85 GB` free).*
 
@@ -120,7 +123,7 @@ Exact `147×` scaled document, chunk, and per-category redaction counts verified
 
 ## 7. Redaction Quality Evaluation (Synthetic Labeled Corpus)
 
-From `benchmarks/redaction_eval.json` (`31` labeled synthetic examples including 2 documented hard-case limitations; **not** a measure of comprehensive real-world PII detection):
+**Historical `v0.1.0` (`31` synthetic cases, pre-fix):**
 
 | Category | TP | FP | FN | Precision | Recall | F1 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -131,15 +134,15 @@ From `benchmarks/redaction_eval.json` (`31` labeled synthetic examples including
 | `phone` | 5 | 0 | 1 | `1.0000` | `0.8333` | `0.9091` |
 | **Micro-average** | **27** | **1** | **1** | **`0.9643`** | **`0.9643`** | **`0.9643`** |
 
-Documented mismatch (in the updated synthetic regression corpus `benchmarks/redaction_eval.json`, 44 cases): micro-averaged Precision **`1.0000`**, Recall **`0.9767`**, F1 **`0.9882`** (`TP=42`, `FP=0`, `FN=1` — unformatted domestic 10-digit `4155550199` intentionally excluded to avoid numeric false positives in prose). Earlier 31-case evaluation recorded `0.9643` F1 due to the `1.2.3.4.5` IPv4 FP, which is now fixed by explicit dotted-digit boundary checks.
+**Current `v0.1.1` (`44` synthetic regression cases in `benchmarks/redaction_eval.json`):** micro-averaged Precision **`1.0000`**, Recall **`0.9767`**, F1 **`0.9882`** (`TP=42`, `FP=0`, `FN=1` — unformatted domestic 10-digit `4155550199` intentionally excluded to avoid numeric false positives in prose). Per-category F1: `jwt`, `api_key`, `email`, and `ipv4` = `1.0000`; `phone` = `0.9333` (`TP=7, FP=0, FN=1`). The earlier `1.2.3.4.5` IPv4 false positive is fixed by explicit dotted-digit boundary checks. *(Measures supported pattern-based detection on synthetic examples only — not real-world PII coverage.)*
 
 ---
 
-## 8. Post-Hardening Regression Gate (34.04 MB & 340.42 MB, ext4)
+## 8. `v0.1.1` Remediation Regression Gate (34.04 MB & 340.42 MB, ext4)
 
-Measured on the exact same `fancyzhx/ag_news` corpus after upgrading to `pyo3 0.30.1`, adding `tempfile::NamedTempFile`, boundary-checked redaction, `max_line_bytes`, `CharChunkPlan`, and `pyo3::intern!` (all 6 engines byte-for-byte SHA-256 identical to the initial run, `544d0cd91aad...`, 0 new false positives across all 120,000 AG News documents):
+Measured on the exact same `fancyzhx/ag_news` corpus after upgrading to `pyo3 0.30.1`, adding `tempfile::NamedTempFile`, boundary-checked redaction, `max_line_bytes`, `CharChunkPlan`, and `pyo3::intern!` (all 6 engines byte-for-byte SHA-256 identical to `v0.1.0`, `544d0cd91aad...` on Small and `67c5fea98c12...` on Medium; `0` new false positives across all 120,000 AG News documents). Large (1.02 GB) and Stress (5.00 GB) were **not** re-run for `v0.1.1`, and the follow-on `v0.1.1` Medium CPU scaling sweep experienced laptop thermal throttling and is intentionally excluded from scaling claims.
 
-| Metric (34.04 MB, 10 runs, ext4) | Initial | Post-Hardening | Notes |
+| Metric (34.04 MB, 10 runs, ext4) | `v0.1.0` Historical | `v0.1.1` Gate | Notes |
 | --- | ---: | ---: | --- |
 | Rust compute-only (`bench_core.rs`) | `39.7 ms` | **`37.9 ms`** | `3.17M docs/s`, `776.8 MB/s` |
 | Rust in-memory `process_batch` | `72.4 ms` | **`62.8 ms`** | `1.91M docs/s` |
@@ -148,4 +151,4 @@ Measured on the exact same `fancyzhx/ag_news` corpus after upgrading to `pyo3 0.
 | `rschunk` 20w median (PSS) | `0.321s` (`91.1 MB`) | **`0.247s`** (`126.6 MB`) | `2.32×` vs `orjson` MP (`0.575s`, `437.0 MB` PSS) |
 | `rschunk` 1T median (PSS) | `0.461s` (`67.8 MB`) | **`0.379s`** (`69.4 MB`) | Faster with flat 1T memory |
 
-On Medium (340.42 MB, 3 runs, ext4): `rschunk` 20w **`3.119s`** (`384.7k docs/s`, `144.6 MB` PSS) vs `orjson` MP `8.206s` (`555.7 MB` PSS) — **`2.63×` faster at `74.0%` lower PSS**. The `~35 MB` PSS increase on 20-worker runs comes from per-thread lazy-DFA caches for the broadened Latin-extended email and JWT patterns.
+On Medium (340.42 MB, 3 runs, ext4): `rschunk` 20w **`3.119s`** (`384.7k docs/s`, `144.6 MB` PSS) vs `orjson` MP `8.206s` (`555.7 MB` PSS) — **`2.63×` faster at `74.0%` lower PSS**. The `~35 MB` PSS increase on 20-worker runs comes from per-thread lazy-DFA caches for the broadened Latin-extended email and JWT patterns. *(Note: the aggregate batch output budget `4 × max_batch_bytes` added right before tagging `v0.1.1` only affects high-amplification batches; normal prose batches at `chunk_size=160, overlap=32` average ~3.5 MiB estimated output per 4,096-doc batch, well below the 32 MiB threshold.)*

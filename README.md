@@ -1,13 +1,13 @@
 # rschunk
 
 [![CI](https://github.com/awanmh/rschunk/actions/workflows/ci.yml/badge.svg)](https://github.com/awanmh/rschunk/actions/workflows/ci.yml)
-[![Rust 1.80+](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](https://www.rust-lang.org/)
+[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org/)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 > High-performance, privacy-aware text preprocessing engine for Python and AI pipelines.
 
-**`rschunk`** (`v0.1.0`) offloads streaming JSONL parsing, pattern-based sensitive-data redaction, and deterministic overlapping text chunking from GIL-bound Python to multi-threaded **Rust** (`PyO3` + `Rayon`), keeping a clean, zero-dependency, typed Python API.
+**`rschunk`** (`v0.1.1`) offloads streaming JSONL parsing, pattern-based sensitive-data redaction, and deterministic overlapping text chunking from GIL-bound Python to multi-threaded **Rust** (`PyO3` + `Rayon`), keeping a clean, zero-dependency, typed Python API.
 
 ---
 
@@ -19,13 +19,19 @@ Preprocessing large JSONL corpora before LLM/RAG ingestion in pure Python encoun
 2. **Multiprocessing memory & IPC overhead:** `ProcessPoolExecutor` bypasses the GIL at the cost of worker startup, copy-on-write page divergence, and inter-process serialization.
 3. **Unbounded batching:** Loading entire corpora or unconstrained document batches into memory risks OOM failures as file sizes grow.
 
-`rschunk` addresses these with linear-time Rust regexes (`LazyLock<RegexSet>`), `py.allow_threads(...)` GIL release, Rayon work-stealing parallelism, and streaming micro-batches bounded by both document count and raw input bytes.
+`rschunk` addresses these with linear-time Rust regexes (`LazyLock<RegexSet>`), `py.detach(...)` GIL release (`pyo3 0.30.1`), Rayon work-stealing parallelism, and streaming micro-batches bounded by document count, raw input bytes, and estimated aggregate output bytes.
 
 ---
 
 ## 2. Installation
 
-Local source build (requires Rust `1.80+`, Python `3.10+`, and `maturin`):
+Install from PyPI:
+
+```bash
+pip install rschunk
+```
+
+Local source build (requires Rust `1.85+`, Python `3.10+`, and `maturin`):
 
 ```bash
 git clone https://github.com/awanmh/rschunk.git
@@ -83,7 +89,7 @@ print(summary)
 
 ## 4. Public API
 
-All functions release the Python GIL during Rust execution (`py.allow_threads`). Type annotations live in [python/rschunk/__init__.py](python/rschunk/__init__.py) and [python/rschunk/_rschunk.pyi](python/rschunk/_rschunk.pyi) (PEP 561 `py.typed` included).
+All functions release the Python GIL during Rust execution (`py.detach`). Type annotations live in [python/rschunk/__init__.py](python/rschunk/__init__.py) and [python/rschunk/_rschunk.pyi](python/rschunk/_rschunk.pyi) (PEP 561 `py.typed` included).
 
 - **`redact_text(text: str) -> tuple[str, RedactionStats]`**
   Returns `(sanitized_text, stats)` where `stats` contains `email`, `ipv4`, `api_key`, `jwt`, `phone`, and `total`.
@@ -102,7 +108,7 @@ All functions release the Python GIL during Rust execution (`py.allow_threads`).
 ```mermaid
 flowchart LR
     A["Python Caller<br/>(list[str] or JSONL path)"] --> B["PyO3 Boundary<br/>(rschunk._rschunk)"]
-    B --> C["GIL Release<br/>py.allow_threads(...)"]
+    B --> C["GIL Release<br/>py.detach(...)"]
     C --> D["1 MiB BufReader<br/>(batch_size / max_batch_bytes arena)"]
     D --> E["Rayon Thread Pool<br/>(parallel work-stealing)"]
     E --> F["Zero-DOM Serde Extractor<br/>(Cow borrow + IgnoredAny)"]
@@ -128,10 +134,28 @@ Rules run in order `JWT → API key → email → IPv4 → phone` using explicit
 
 ---
 
-## 7. Benchmark Results (Verified)
+## 7. Benchmark Results
 
 **Hardware & Runtime:** `13th Gen Intel(R) Core(TM) i7-13700H` (20 logical cores), Python `3.12.3`, Rust `1.101.0` (`--release`, thin LTO), Linux WSL2.
 **Small corpus:** 120,000 **unique** articles from [`fancyzhx/ag_news`](https://huggingface.co/datasets/fancyzhx/ag_news) (`34.04 MB`, 15.16% deterministic synthetic PII/secrets, `seed=42`, ext4, median of 10 warm runs).
+
+### `v0.1.1` Verified Regression Gate (Small 34.04 MB & Medium 340.42 MB, ext4)
+
+All 6 engines matched byte-for-byte SHA-256 (`544d0cd91aad...` on Small, `67c5fea98c12...` on Medium; identical to `v0.1.0`):
+
+| Metric | `v0.1.0` Historical | `v0.1.1` Gate | Notes |
+| --- | ---: | ---: | --- |
+| `rschunk` 20w Small (34.04 MB, 10 runs) | `0.321s` (`91.1 MB` PSS) | **`0.247s`** (`126.6 MB` PSS) | **`485,239 docs/s`**, `2.32×` vs `orjson` MP (`0.575s`, `437.0 MB` PSS) |
+| `rschunk` 1T Small (34.04 MB, 10 runs) | `0.461s` (`67.8 MB` PSS) | **`0.379s`** (`69.4 MB` PSS) | Flat 1T memory |
+| Python `process_batch` (34.04 MB) | `638.8 ms` | **`296.5 ms`** | **`2.15×` faster** (`pyo3::intern!`) |
+| Warm streaming `process_jsonl_file` | `296.6 ms` | **`260.3 ms`** | **`461.0k docs/s`, `130.8 MB/s`** |
+| `rschunk` 20w Medium (340.42 MB, 3 runs) | `3.893s` (`100.3 MB` PSS) | **`3.119s`** (`144.6 MB` PSS) | **`384.7k docs/s`**, `2.63×` vs `orjson` MP (`8.206s`, `555.7 MB` PSS) |
+
+The `~35 MB` 20-worker PSS delta reflects per-thread lazy-DFA caches for the broadened Unicode email and JWT patterns.
+
+### Historical `v0.1.0` Full Matrix (34 MB — includes Large, Stress & CPU Scaling)
+
+*Historical baseline measured on `v0.1.0` prior to `v0.1.1` hardening — charts below visualize this full `v0.1.0` matrix.*
 
 | Engine | Median (s) | Min–Max (s) | Docs/s | MB/s | Peak PSS (MB) | Peak RSS (MB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -142,12 +166,11 @@ Rules run in order `JWT → API key → email → IPv4 → phone` using explicit
 | `rschunk` (Rust, 1T) | `0.461s` | `0.449–0.478` | `260,172.2` | `73.81` | `67.8` | `80.7` |
 | **`rschunk` (Rust + Rayon, 20w)** | **`0.321s`** | **`0.290–0.642`** | **`373,635.9`** | **`105.99`** | **`91.1`** | **`102.7`** |
 
-Highlights from the full suite (see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [docs/BENCHMARK_METHODOLOGY.md](docs/BENCHMARK_METHODOLOGY.md)):
-- **Small (34 MB, ext4):** `rschunk` 20w is **24.75×** faster than stdlib 1T and **2.66×** faster than optimized 20-worker `orjson` Python MP at **79.2% lower PSS**. All 6 engines produced byte-for-byte identical SHA-256 outputs.
-- **CPU scaling (340 MB replicated, ext4):** Peak throughput occurred at **`RAYON_NUM_THREADS=8`** (`2.449s`, **`490,061 docs/s`**, `139.0 MB/s`, `78.6 MB` PSS), outperforming both 16 threads (`6.293s`) and 20 threads (`3.533s`).
-- **Layer breakdown (34 MB):** Pure-Rust compute-only `39.7 ms` (`3.02M docs/s`); Rust in-memory batch `72.4 ms`; Python `process_batch` `638.8 ms` (`88.7%` FFI object conversion); warm streaming `296.6 ms` (`404.6k docs/s`).
-- **Large (1.02 GB replicated, WSL2 9p NTFS):** I/O-bound at `~21–25 MB/s` across all engines (`orjson` MP `41.52s` / `406.6 MB` PSS vs `rschunk` 20w `48.44s` / `104.1 MB` PSS).
-- **Stress (5.00 GB replicated, 17.64M docs, WSL2 9p NTFS):** Completed in `228.27s` with peak **100.8 MB PSS** (`111.0 MB` RSS).
+Highlights from the historical `v0.1.0` full suite (see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [docs/BENCHMARK_METHODOLOGY.md](docs/BENCHMARK_METHODOLOGY.md)):
+- **Small (34 MB, ext4):** `rschunk` 20w was **24.75×** faster than stdlib 1T and **2.66×** faster than optimized 20-worker `orjson` Python MP at **79.2% lower PSS**.
+- **CPU scaling (340 MB replicated, ext4, `v0.1.0`):** Peak throughput occurred at **`RAYON_NUM_THREADS=8`** (`2.449s`, **`490,061 docs/s`**, `139.0 MB/s`, `78.6 MB` PSS), outperforming both 16 threads (`6.293s`) and 20 threads (`3.533s`). *(Not re-measured cleanly for `v0.1.1` due to thermal throttling during follow-on laptop runs.)*
+- **Large (1.02 GB replicated, WSL2 9p NTFS, `v0.1.0`):** I/O-bound at `~21–25 MB/s` across all engines (`orjson` MP `41.52s` / `406.6 MB` PSS vs `rschunk` 20w `48.44s` / `104.1 MB` PSS).
+- **Stress (5.00 GB replicated, 17.64M docs, WSL2 9p NTFS, `v0.1.0`):** Completed in `228.27s` with peak **100.8 MB PSS** (`111.0 MB` RSS). *(Not re-run for `v0.1.1`.)*
 
 ![End-to-End 6-Engine Benchmark](benchmarks/benchmark_chart.png)
 
@@ -180,8 +203,7 @@ pytest
 ## 9. Correctness, Determinism & Memory Behavior
 
 - **Determinism:** Given identical input and parameters, chunk boundaries, redaction counts, and output ordering are deterministic across Rayon worker counts (verified via identical SHA-256 hashes at `RAYON_NUM_THREADS=1, 4, 8, 20`).
-- **Atomic writes:** Failures mid-stream delete the sibling temporary file and leave any pre-existing `output_path` untouched.
-- **Memory model:** Streaming enforces `batch_size`, `max_batch_bytes` (default `8 MiB`), and `max_line_bytes` (default `64 MiB`), shrinks reusable buffers after oversized records, and streams oversized or high-amplification single lines directly to `BufWriter`. Duplicate JSON keys follow `serde_json` / Python `json.loads` semantics (last occurrence wins).
+- **Memory model:** Streaming enforces `batch_size`, `max_batch_bytes` (default `8 MiB`), `max_line_bytes` (default `64 MiB`), and an aggregate estimated per-batch output budget (`4 × max_batch_bytes`), shrinks reusable buffers after oversized records, and streams oversized or high-amplification single lines directly to `BufWriter`. Duplicate JSON keys follow `serde_json` / Python `json.loads` semantics (last occurrence wins).
 - **Atomic writes & permissions:** Failures mid-stream automatically delete the sibling `NamedTempFile` (`O_EXCL`, mode `0600` on Unix) and leave any pre-existing `output_path` untouched. Symlink targets are replaced rather than followed.
 
 ---
@@ -202,18 +224,19 @@ pytest
 
 | Platform | Python Versions | Status |
 | --- | --- | --- |
-| Linux `x86_64` | 3.10–3.13 | Published on PyPI (`v0.1.0`); latest `main` verified locally on `3.12` |
-| Linux `aarch64` | 3.10–3.13 | Published on PyPI (`v0.1.0`) |
-| Windows `x64` | 3.10–3.13 | Published on PyPI (`v0.1.0`) |
-| macOS `x86_64` & `arm64` | 3.12 | Published on PyPI (`v0.1.0`) |
+| Linux `x86_64` | 3.10–3.13 | Published on PyPI (`v0.1.0` & `v0.1.1`) |
+| Linux `aarch64` | 3.10–3.13 | Published on PyPI (`v0.1.0` & `v0.1.1`) |
+| Windows `x64` | 3.10–3.13 | Published on PyPI (`v0.1.0` & `v0.1.1`) |
+| macOS `x86_64` & `arm64` | 3.12 | Published on PyPI (`v0.1.0` & `v0.1.1`) |
 
 ---
 
 ## 12. Documentation
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Design decisions, memory model, and trade-offs
-- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Benchmark tables, CPU scaling, layer breakdown, and redaction metrics
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Historical `v0.1.0` benchmark suite & `v0.1.1` regression gate
 - [docs/BENCHMARK_METHODOLOGY.md](docs/BENCHMARK_METHODOLOGY.md) — Measurement controls, baselines, and caveats
+- [SECURITY.md](SECURITY.md) — Supported versions, security reporting, and redaction scope
 - [CHANGELOG.md](CHANGELOG.md) — Release history
 
 ---

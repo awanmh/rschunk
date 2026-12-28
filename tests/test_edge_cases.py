@@ -190,7 +190,7 @@ def test_invalid_field_and_malformed_jsonl_preserve_existing_output(tmp_path: Pa
         rschunk.process_jsonl_file(str(inp), str(out), "text", 50, 10)
 
     assert out.read_text(encoding="utf-8") == "KEEP_ME"
-    assert [p.name for p in tmp_path.iterdir()] == ["bad_field.jsonl", "target.jsonl"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["bad_field.jsonl", "target.jsonl"]
 
 
 def test_parse_errors_do_not_leak_secrets_and_unicode_escape_redacts(tmp_path: Path) -> None:
@@ -336,6 +336,27 @@ def test_amplification_line_streams_directly(tmp_path: Path) -> None:
     s = rschunk.process_jsonl_file(str(inp), str(out), "text", chunk_size=2, overlap=1)
     assert s["documents_processed"] == 1
     assert s["chunks_written"] == 19_999
+
+
+def test_small_amplifying_lines_respect_aggregate_batch_output_budget(tmp_path: Path) -> None:
+    """Bounded regression test for F-004 batch output amplification."""
+    inp = tmp_path / "amp_batch.jsonl"
+    line = json.dumps({"text": "z" * 400}) + "\n"
+    docs = 64
+    inp.write_text(line * docs, encoding="utf-8")
+    out = tmp_path / "amp_batch_out.jsonl"
+    s = rschunk.process_jsonl_file(
+        str(inp),
+        str(out),
+        "text",
+        chunk_size=2,
+        overlap=1,
+        batch_size=4096,
+        max_batch_bytes=32 * 1024,
+    )
+    assert s["documents_processed"] == docs
+    assert s["chunks_written"] == docs * 399
+    assert s["bytes_written"] > 0
 
 
 def test_concurrent_python_calls(tmp_path: Path) -> None:

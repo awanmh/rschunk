@@ -22,6 +22,10 @@ pub const DEFAULT_BATCH_SIZE: usize = 4096;
 /// Default byte-size budget (8 MiB) per micro-batch for streaming JSONL processing.
 pub const DEFAULT_MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
+/// Multiplier applied to `max_batch_bytes` to derive the aggregate estimated
+/// output budget per micro-batch before triggering a flush.
+const BATCH_OUTPUT_BUDGET_FACTOR: usize = 4;
+
 /// Default maximum byte length for a single JSONL line (64 MiB, excluding line terminator).
 pub const DEFAULT_MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -333,22 +337,41 @@ fn stream_one_line_direct<W: Write>(
     Ok((chunk_count, counting.written, stats))
 }
 
-/// Heuristic: estimate worst-case character-mode output amplification for a raw line.
-/// When a single line could expand substantially, stream it directly instead of
-/// buffering it alongside a parallel micro-batch.
+/// Estimate worst-case serialized JSONL output bytes for a single raw line.
+///
+/// Uses raw line byte length as an upper bound on Unicode scalar count and
+/// accounts for overlapping sliding-window expansion plus JSON wrapper overhead.
+/// Redaction can expand very short matched tokens slightly beyond this estimate.
 #[inline]
-fn should_stream_direct(trimmed_len: usize, opts: &PipelineOptions<'_>) -> bool {
-    if trimmed_len >= opts.max_batch_bytes {
+fn estimate_line_output_bytes(trimmed_len: usize, opts: &PipelineOptions<'_>) -> usize {
+    let step = opts.chunk_size - opts.overlap;
+    match opts.mode {
+        ChunkMode::Chars => {
+            let est_chunks = trimmed_len.div_ceil(step).max(1);
+            let per_chunk_text = trimmed_len.min(opts.chunk_size);
+            est_chunks.saturating_mul(per_chunk_text.saturating_add(CHUNK_WRAPPER_ESTIMATE_BYTES))
+        }
+        ChunkMode::Words => {
+            let est_words = trimmed_len.div_ceil(2);
+            let est_chunks = est_words.div_ceil(step).max(1);
+            trimmed_len.saturating_add(est_chunks.saturating_mul(CHUNK_WRAPPER_ESTIMATE_BYTES))
+        }
+    }
+}
+
+/// Return true when a single line should bypass micro-batch buffering and stream
+/// straight to `BufWriter` to keep peak memory bounded.
+#[inline]
+fn should_stream_direct(trimmed_len: usize, est_out: usize, opts: &PipelineOptions<'_>) -> bool {
+    let max_batch_output_bytes = opts
+        .max_batch_bytes
+        .saturating_mul(BATCH_OUTPUT_BUDGET_FACTOR);
+    if trimmed_len >= opts.max_batch_bytes || est_out >= max_batch_output_bytes {
         return true;
     }
-    if matches!(opts.mode, ChunkMode::Chars) {
-        let step = opts.chunk_size - opts.overlap;
-        let est_chunks = trimmed_len.div_ceil(step);
-        let est_bytes = est_chunks.saturating_mul(opts.chunk_size.saturating_add(128));
-        // If a single line's estimated output exceeds 1 MiB AND expands > 8x, stream directly.
-        return est_bytes > 1024 * 1024 && est_bytes > trimmed_len.saturating_mul(8);
-    }
-    false
+    matches!(opts.mode, ChunkMode::Chars)
+        && est_out > 1024 * 1024
+        && est_out > trimmed_len.saturating_mul(8)
 }
 
 /// Stream a JSONL file to disk while parallelizing parsing, redaction, chunking,
@@ -359,7 +382,8 @@ fn should_stream_direct(trimmed_len: usize, opts: &PipelineOptions<'_>) -> bool 
 /// - Writes regular files and symlinks via `tempfile::NamedTempFile::new_in` (`O_EXCL`,
 ///   mode `0600` on Unix, RAII cleanup on failure) and atomically renames on success;
 ///   symlink destinations are replaced rather than followed.
-/// - Enforces `max_line_bytes`, `batch_size`, and `max_batch_bytes`.
+/// - Enforces `max_line_bytes`, `batch_size`, `max_batch_bytes`, and an aggregate
+///   estimated per-batch output budget (`4 * max_batch_bytes`).
 /// - Streams oversized or high-amplification single records directly to `BufWriter`.
 /// - Only `text_field` is redacted; `id_field` passes through verbatim.
 pub fn process_jsonl_file(
@@ -396,6 +420,10 @@ pub fn process_jsonl_file(
     let mut batch_data = String::with_capacity(initial_arena);
     let mut batch_meta: Vec<(usize, usize, usize, usize)> =
         Vec::with_capacity(opts.batch_size.min(8192));
+    let max_batch_output_bytes = opts
+        .max_batch_bytes
+        .saturating_mul(BATCH_OUTPUT_BUDGET_FACTOR);
+    let mut batch_est_output_bytes = 0usize;
     let mut line_buf = String::new();
     let mut line_number = 0usize;
     let mut doc_index = 0usize;
@@ -465,7 +493,8 @@ pub fn process_jsonl_file(
         }
 
         let trimmed = line_buf.trim_end_matches(['\r', '\n']);
-        if should_stream_direct(trimmed.len(), opts) {
+        let est_out = estimate_line_output_bytes(trimmed.len(), opts);
+        if should_stream_direct(trimmed.len(), est_out, opts) {
             flush_batch(
                 &mut batch_data,
                 &mut batch_meta,
@@ -474,6 +503,7 @@ pub fn process_jsonl_file(
                 &mut bytes_written,
                 &mut total_stats,
             )?;
+            batch_est_output_bytes = 0;
             let (count, written, st) = stream_one_line_direct(
                 line_number,
                 doc_index,
@@ -490,7 +520,8 @@ pub fn process_jsonl_file(
         }
 
         if !batch_meta.is_empty()
-            && batch_data.len().saturating_add(trimmed.len()) > opts.max_batch_bytes
+            && (batch_data.len().saturating_add(trimmed.len()) > opts.max_batch_bytes
+                || batch_est_output_bytes.saturating_add(est_out) > max_batch_output_bytes)
         {
             flush_batch(
                 &mut batch_data,
@@ -500,15 +531,20 @@ pub fn process_jsonl_file(
                 &mut bytes_written,
                 &mut total_stats,
             )?;
+            batch_est_output_bytes = 0;
         }
 
         let s = batch_data.len();
         batch_data.push_str(trimmed);
         let e = batch_data.len();
         batch_meta.push((line_number, doc_index, s, e));
+        batch_est_output_bytes = batch_est_output_bytes.saturating_add(est_out);
         doc_index += 1;
 
-        if batch_meta.len() >= opts.batch_size || batch_data.len() >= opts.max_batch_bytes {
+        if batch_meta.len() >= opts.batch_size
+            || batch_data.len() >= opts.max_batch_bytes
+            || batch_est_output_bytes >= max_batch_output_bytes
+        {
             flush_batch(
                 &mut batch_data,
                 &mut batch_meta,
@@ -517,6 +553,7 @@ pub fn process_jsonl_file(
                 &mut bytes_written,
                 &mut total_stats,
             )?;
+            batch_est_output_bytes = 0;
         }
     }
 
@@ -805,7 +842,9 @@ mod tests {
         input.flush().unwrap();
         let output = NamedTempFile::new().unwrap();
         let opts = default_opts("text", 2, 1);
-        assert!(should_stream_direct(body.len() + 12, &opts));
+        let line_len = body.len() + 12;
+        let est_out = estimate_line_output_bytes(line_len, &opts);
+        assert!(should_stream_direct(line_len, est_out, &opts));
 
         let summary = process_jsonl_file(
             input.path().to_str().unwrap(),
@@ -815,6 +854,41 @@ mod tests {
         .unwrap();
         assert_eq!(summary.documents_processed, 1);
         assert_eq!(summary.chunks_written, 19_999);
+    }
+
+    #[test]
+    fn aggregate_output_budget_bounds_batch_of_small_amplifying_lines() {
+        let mut input = NamedTempFile::new().unwrap();
+        let body = "a".repeat(200);
+        let docs = 40usize;
+        for _ in 0..docs {
+            writeln!(input, r#"{{"text": "{body}"}}"#).unwrap();
+        }
+        input.flush().unwrap();
+
+        let output = NamedTempFile::new().unwrap();
+        let mut opts = default_opts("text", 2, 1);
+        opts.batch_size = 4096;
+        opts.max_batch_bytes = 32 * 1024;
+        let line_len = body.len() + 12;
+        let est_out = estimate_line_output_bytes(line_len, &opts);
+        // Each line stays under the 1 MiB direct-stream trigger, yet 40 lines exceed 4 * max_batch_bytes.
+        assert!(!should_stream_direct(line_len, est_out, &opts));
+        assert!(est_out.saturating_mul(docs) > opts.max_batch_bytes * BATCH_OUTPUT_BUDGET_FACTOR);
+
+        let summary = process_jsonl_file(
+            input.path().to_str().unwrap(),
+            output.path().to_str().unwrap(),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(summary.documents_processed, docs);
+        assert_eq!(summary.chunks_written, docs * 199);
+
+        let mut word_opts = default_opts("text", 2, 1);
+        word_opts.mode = ChunkMode::Words;
+        let word_est = estimate_line_output_bytes(line_len, &word_opts);
+        assert!(word_est > line_len);
     }
 
     #[cfg(unix)]
