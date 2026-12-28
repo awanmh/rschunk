@@ -48,10 +48,15 @@ jobs:
 
   build-macos:
     name: Build macOS wheels (${{ matrix.target }})
-    runs-on: macos-latest
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        target: [x86_64, aarch64]
+        include:
+          - os: macos-15-intel
+            target: x86_64
+          - os: macos-latest
+            target: aarch64
     steps:
       - uses: actions/checkout@v4
       - uses: PyO3/maturin-action@v1
