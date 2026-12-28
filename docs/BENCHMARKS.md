@@ -131,4 +131,21 @@ From `benchmarks/redaction_eval.json` (`31` labeled synthetic examples including
 | `phone` | 5 | 0 | 1 | `1.0000` | `0.8333` | `0.9091` |
 | **Micro-average** | **27** | **1** | **1** | **`0.9643`** | **`0.9643`** | **`0.9643`** |
 
-Documented mismatches: (1) `ipv4` FP on 5-octet `1.2.3.4.5` (no lookaround in linear-time Rust `regex`); (2) `phone` FN on unformatted 10-digit `4155550199` (intentionally excluded to avoid numeric false positives in prose).
+Documented mismatch (in the updated synthetic regression corpus `benchmarks/redaction_eval.json`, 44 cases): micro-averaged Precision **`1.0000`**, Recall **`0.9767`**, F1 **`0.9882`** (`TP=42`, `FP=0`, `FN=1` — unformatted domestic 10-digit `4155550199` intentionally excluded to avoid numeric false positives in prose). Earlier 31-case evaluation recorded `0.9643` F1 due to the `1.2.3.4.5` IPv4 FP, which is now fixed by explicit dotted-digit boundary checks.
+
+---
+
+## 8. Post-Hardening Regression Gate (34.04 MB & 340.42 MB, ext4)
+
+Measured on the exact same `fancyzhx/ag_news` corpus after upgrading to `pyo3 0.30.1`, adding `tempfile::NamedTempFile`, boundary-checked redaction, `max_line_bytes`, `CharChunkPlan`, and `pyo3::intern!` (all 6 engines byte-for-byte SHA-256 identical to the initial run, `544d0cd91aad...`, 0 new false positives across all 120,000 AG News documents):
+
+| Metric (34.04 MB, 10 runs, ext4) | Initial | Post-Hardening | Notes |
+| --- | ---: | ---: | --- |
+| Rust compute-only (`bench_core.rs`) | `39.7 ms` | **`37.9 ms`** | `3.17M docs/s`, `776.8 MB/s` |
+| Rust in-memory `process_batch` | `72.4 ms` | **`62.8 ms`** | `1.91M docs/s` |
+| Python `process_batch` | `638.8 ms` | **`296.5 ms`** | **`2.15×` faster** (`pyo3::intern!` + `0.30.1`) |
+| Warm streaming `process_jsonl_file` | `296.6 ms` | **`260.3 ms`** | **`461.0k docs/s`, `130.8 MB/s`** |
+| `rschunk` 20w median (PSS) | `0.321s` (`91.1 MB`) | **`0.247s`** (`126.6 MB`) | `2.32×` vs `orjson` MP (`0.575s`, `437.0 MB` PSS) |
+| `rschunk` 1T median (PSS) | `0.461s` (`67.8 MB`) | **`0.379s`** (`69.4 MB`) | Faster with flat 1T memory |
+
+On Medium (340.42 MB, 3 runs, ext4): `rschunk` 20w **`3.119s`** (`384.7k docs/s`, `144.6 MB` PSS) vs `orjson` MP `8.206s` (`555.7 MB` PSS) — **`2.63×` faster at `74.0%` lower PSS**. The `~35 MB` PSS increase on 20-worker runs comes from per-thread lazy-DFA caches for the broadened Latin-extended email and JWT patterns.

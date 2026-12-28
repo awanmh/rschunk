@@ -125,11 +125,12 @@ def prepare_dataset(
     num_docs: int,
     pii_rate: float,
     seed: int,
+    revision: str | None = "eb185aade064a813bc0b7f42de02595523103ca4",
 ) -> dict[str, Any]:
     from datasets import load_dataset
 
-    print(f"Loading dataset '{dataset_name}' (split='{split}')...")
-    ds = load_dataset(dataset_name, split=split)
+    print(f"Loading dataset '{dataset_name}' (split='{split}', revision={revision})...")
+    ds = load_dataset(dataset_name, split=split, revision=revision)
 
     available = len(ds)
     target_docs = min(num_docs, available)

@@ -10,11 +10,11 @@ Preprocessing text for AI/RAG ingestion (JSONL parsing, pattern-based redaction,
 - **Memory safety without GC pauses:** Compile-time ownership and borrowing keep tail latency predictable and peak memory tight.
 - **Zero `unsafe` code:** The entire library and extension layer are written in safe Rust.
 
-## 2. Why PyO3 (and staying on `0.25`)?
+## 2. Why PyO3 (`0.30.1`)?
 
-Python remains the dominant orchestration language for ML/data pipelines. PyO3 exposes a native extension module (`rschunk._rschunk`) with clean Python exception mapping (`PyValueError`, `PyIOError`) and minimal glue code.
+Python remains the dominant orchestration language for ML/data pipelines. PyO3 exposes a native extension module (`rschunk._rschunk`) with clean Python exception mapping (`PyValueError`, `PyIOError`, `PyTypeError`) and minimal glue code.
 
-PyO3 is pinned at `0.25` for v0.1.0 because it provides mature, well-tested `py.allow_threads(...)` GIL-release semantics and supports CPython 3.10–3.13 without unnecessary API churn.
+`rschunk` uses `pyo3 0.30.1` (`py.detach(...)` GIL-release API, supporting CPython 3.9–3.15, MSRV `1.85`), addressing `RUSTSEC-2026-0176` and `RUSTSEC-2026-0177` reported against `0.25.1` while eliminating 6 transitive crates.
 
 ## 3. Why Rayon?
 
@@ -51,7 +51,7 @@ This is **not** strictly zero-copy end-to-end (reading into `line_buf`, copying 
 
 ## 6. Why Atomic Sibling Temp-File Writes?
 
-If parsing fails at line 50,000, writing directly to `output_path` leaves truncated corrupt output and destroys any previous file at that path. Writing to a sibling `.rschunk.<pid>.<seq>.tmp` file guarded by a `Drop` cleanup struct and committing via `fs::rename` guarantees atomic replacement on success and clean rollback on failure. Non-regular special outputs (e.g., `/dev/null`) bypass temp+rename and write directly.
+If parsing fails at line 50,000, writing directly to `output_path` leaves truncated corrupt output and destroys any previous file at that path. `src/io_util.rs` writes via `tempfile::NamedTempFile::new_in` (CSPRNG filename, `O_EXCL`, Unix mode `0600`, automatic RAII deletion on drop) and atomically renames into `output_path` after flushing (and optional `sync_all()` when `fsync=True`). Symlink targets are replaced rather than followed; non-regular special outputs (e.g., `/dev/null`) write directly.
 
 ## 7. Why Python FFI Boundary Crossings Matter
 

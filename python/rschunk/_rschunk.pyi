@@ -50,4 +50,6 @@ def process_jsonl_file(
     id_field: str | None = None,
     batch_size: int = 4096,
     max_batch_bytes: int = 8_388_608,
+    max_line_bytes: int = 67_108_864,
+    fsync: bool = False,
 ) -> FileProcessSummary: ...

@@ -1,14 +1,13 @@
 """Pure Python reference baselines (original and optimized).
 
-All four baselines enforce the exact same regex patterns, rule ordering,
-placeholders, deterministic sliding-window chunking, and output schema as the
-Rust `rschunk` core:
+All four baselines enforce the exact same regex patterns, boundary rules,
+rule ordering, placeholders, deterministic sliding-window chunking, and output
+schema as the Rust `rschunk` core:
 
 1. `process_jsonl_python_single` — Original stdlib `json` + `re`, text I/O.
 2. `process_jsonl_python_multiprocessing` — Original `ProcessPoolExecutor`.
 3. `process_jsonl_python_opt_single` — Optimized Python using `orjson`,
-   single-pass combined regex pre-filter, binary 1 MiB buffered I/O, and
-   `fout.tell()` byte accounting (no double UTF-8 encoding).
+   exact C-level literal guards, binary 1 MiB buffered I/O, and no double UTF-8 encoding.
 4. `process_jsonl_python_opt_multiprocessing` — Optimized `ProcessPoolExecutor`
    returning a single `bytes` blob per micro-batch to minimize IPC overhead.
 """
@@ -34,22 +33,24 @@ PLACEHOLDER_EMAIL = "[REDACTED_EMAIL]"
 PLACEHOLDER_IPV4 = "[REDACTED_IP]"
 PLACEHOLDER_PHONE = "[REDACTED_PHONE]"
 
-PATTERN_JWT = r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}"
+PATTERN_JWT = r"e[yw][A-Za-z0-9_-]{9,}\.e[yw][A-Za-z0-9_-]{9,}\.[A-Za-z0-9_-]{16,}"
 PATTERN_API_KEY = (
-    r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}"
-    r"|\bgh[pousr]_[A-Za-z0-9]{20,}"
-    r"|\bgithub_pat_[A-Za-z0-9_]{22,}"
-    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+    r"sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}"
+    r"|sk_(?:live|test)_[A-Za-z0-9]{20,}"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{22,}"
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
 )
-PATTERN_EMAIL = r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+PATTERN_EMAIL = r"[A-Za-z0-9\u00c0-\u024f._%+-]+@[A-Za-z0-9\u00c0-\u024f.-]+\.[A-Za-z]{2,}"
 PATTERN_IPV4 = (
-    r"\b(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}"
-    r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\b"
+    r"(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}"
+    r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
 )
 PATTERN_PHONE = (
-    r"\+[1-9][0-9]{0,2}[-.\s](?:\([0-9]{2,4}\)[-.\s]?|[0-9]{2,4}[-.\s])[0-9]{3,4}[-.\s][0-9]{4}\b"
-    r"|\([0-9]{3}\)[-.\s]?[0-9]{3}[-.\s][0-9]{4}\b"
-    r"|\b[0-9]{3}[-.\s][0-9]{3}[-.\s][0-9]{4}\b"
+    r"\+[1-9][0-9]{0,2}[-.\s](?:\([0-9]{2,4}\)[-.\s]?|[0-9]{2,4}[-.\s])[0-9]{3,4}[-.\s][0-9]{4}"
+    r"|\+[1-9][0-9]{7,14}"
+    r"|\([0-9]{3}\)[-.\s]?[0-9]{3}[-.\s][0-9]{4}"
+    r"|[0-9]{3}[-.\s][0-9]{3}[-.\s][0-9]{4}"
 )
 
 _RE_JWT = re.compile(PATTERN_JWT)
@@ -58,20 +59,15 @@ _RE_EMAIL = re.compile(PATTERN_EMAIL)
 _RE_IPV4 = re.compile(PATTERN_IPV4)
 _RE_PHONE = re.compile(PATTERN_PHONE)
 
-_COMPILED_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
-    ("jwt", _RE_JWT, PLACEHOLDER_JWT),
-    ("api_key", _RE_API_KEY, PLACEHOLDER_API_KEY),
-    ("email", _RE_EMAIL, PLACEHOLDER_EMAIL),
-    ("ipv4", _RE_IPV4, PLACEHOLDER_IPV4),
-    ("phone", _RE_PHONE, PLACEHOLDER_PHONE),
+_COMPILED_RULES: tuple[tuple[str, re.Pattern[str], str, bool], ...] = (
+    ("jwt", _RE_JWT, PLACEHOLDER_JWT, False),
+    ("api_key", _RE_API_KEY, PLACEHOLDER_API_KEY, False),
+    ("email", _RE_EMAIL, PLACEHOLDER_EMAIL, False),
+    ("ipv4", _RE_IPV4, PLACEHOLDER_IPV4, True),
+    ("phone", _RE_PHONE, PLACEHOLDER_PHONE, False),
 )
 
-_SUBN_JWT = _RE_JWT.subn
-_SUBN_API_KEY = _RE_API_KEY.subn
-_SUBN_EMAIL = _RE_EMAIL.subn
-_SUBN_IPV4 = _RE_IPV4.subn
-_SUBN_PHONE = _RE_PHONE.subn
-# Exact necessary guard for phone regex: minimum length 12 and at least one ASCII digit.
+# Exact necessary guard for phone regex: minimum length 10 (`+` + 8 digits is 9; min match is 9) and an ASCII digit.
 _RE_HAS_DIGIT = re.compile(r"[0-9]")
 _HAS_DIGIT = _RE_HAS_DIGIT.search
 
@@ -89,15 +85,57 @@ def empty_stats() -> dict[str, int]:
     }
 
 
+def _is_ascii_alnum(ch: str) -> bool:
+    return ("0" <= ch <= "9") or ("A" <= ch <= "Z") or ("a" <= ch <= "z")
+
+
+def _has_valid_boundaries(text: str, start: int, end: int, check_dotted_digits: bool) -> bool:
+    if start > 0 and _is_ascii_alnum(text[start - 1]):
+        return False
+    if end < len(text) and _is_ascii_alnum(text[end]):
+        return False
+    if check_dotted_digits:
+        if start >= 2 and text[start - 1] == "." and "0" <= text[start - 2] <= "9":
+            return False
+        if end + 1 < len(text) and text[end] == "." and "0" <= text[end + 1] <= "9":
+            return False
+    return True
+
+
+def _replace_bounded(
+    text: str,
+    pattern: re.Pattern[str],
+    placeholder: str,
+    check_dotted_digits: bool,
+) -> tuple[str, int]:
+    parts: list[str] | None = None
+    last_end = 0
+    count = 0
+    for match in pattern.finditer(text):
+        start, end = match.start(), match.end()
+        if not _has_valid_boundaries(text, start, end, check_dotted_digits):
+            continue
+        if parts is None:
+            parts = []
+        parts.append(text[last_end:start])
+        parts.append(placeholder)
+        last_end = end
+        count += 1
+    if parts is None:
+        return text, 0
+    parts.append(text[last_end:])
+    return "".join(parts), count
+
+
 def redact_text_python(text: str) -> tuple[str, dict[str, int]]:
-    """Redact PII and secrets using standard-library `re` (5 sequential passes)."""
+    """Redact supported patterns using stdlib `re` with exact boundary parity."""
     stats = empty_stats()
     if not text:
         return text, stats
 
     current = text
-    for key, pattern, placeholder in _COMPILED_RULES:
-        current, count = pattern.subn(placeholder, current)
+    for key, pattern, placeholder, check_dotted in _COMPILED_RULES:
+        current, count = _replace_bounded(current, pattern, placeholder, check_dotted)
         if count:
             stats[key] += count
             stats["total"] += count
@@ -105,26 +143,29 @@ def redact_text_python(text: str) -> tuple[str, dict[str, int]]:
 
 
 def redact_text_python_opt(text: str) -> tuple[str, dict[str, int]]:
-    """Optimized Python redaction using exact C-level literal guards before `subn`."""
+    """Optimized Python redaction using exact C-level literal guards."""
     c_jwt = c_api_key = c_email = c_ipv4 = c_phone = 0
     current = text
     if current:
-        if "eyJ" in current:
-            current, c_jwt = _SUBN_JWT(PLACEHOLDER_JWT, current)
+        if "ey" in current or "ew" in current:
+            current, c_jwt = _replace_bounded(current, _RE_JWT, PLACEHOLDER_JWT, False)
         if (
             "sk-" in current
+            or "sk_" in current
             or "gh" in current
             or "github_pat_" in current
             or "AKIA" in current
             or "ASIA" in current
         ):
-            current, c_api_key = _SUBN_API_KEY(PLACEHOLDER_API_KEY, current)
+            current, c_api_key = _replace_bounded(
+                current, _RE_API_KEY, PLACEHOLDER_API_KEY, False
+            )
         if "@" in current:
-            current, c_email = _SUBN_EMAIL(PLACEHOLDER_EMAIL, current)
+            current, c_email = _replace_bounded(current, _RE_EMAIL, PLACEHOLDER_EMAIL, False)
         if current.count(".") >= 3:
-            current, c_ipv4 = _SUBN_IPV4(PLACEHOLDER_IPV4, current)
-        if len(current) >= 12 and _HAS_DIGIT(current) is not None:
-            current, c_phone = _SUBN_PHONE(PLACEHOLDER_PHONE, current)
+            current, c_ipv4 = _replace_bounded(current, _RE_IPV4, PLACEHOLDER_IPV4, True)
+        if len(current) >= 9 and _HAS_DIGIT(current) is not None:
+            current, c_phone = _replace_bounded(current, _RE_PHONE, PLACEHOLDER_PHONE, False)
     return current, {
         "email": c_email,
         "ipv4": c_ipv4,
@@ -220,7 +261,7 @@ def _process_lines_chunk(
 def _process_lines_chunk_opt(
     args: tuple[list[tuple[int, bytes]], str, int, int, str, str | None],
 ) -> tuple[bytes, int, list[int]]:
-    """Optimized worker using `orjson`, pre-filter regex, and single bytes payload."""
+    """Optimized worker using `orjson`, literal guards, and single bytes payload."""
     if orjson is None:
         raise RuntimeError("orjson is required for optimized Python baselines")
 
@@ -228,21 +269,20 @@ def _process_lines_chunk_opt(
     loads = orjson.loads
     dumps = orjson.dumps
     opt_nl = orjson.OPT_APPEND_NEWLINE
-    subn_jwt = _SUBN_JWT
-    subn_api = _SUBN_API_KEY
-    subn_email = _SUBN_EMAIL
-    subn_ipv4 = _SUBN_IPV4
-    subn_phone = _SUBN_PHONE
     has_digit = _HAS_DIGIT
+    replace_bounded = _replace_bounded
+    re_jwt, re_api, re_email, re_ipv4, re_phone = (
+        _RE_JWT,
+        _RE_API_KEY,
+        _RE_EMAIL,
+        _RE_IPV4,
+        _RE_PHONE,
+    )
     step = chunk_size - overlap
 
     out = bytearray()
     chunk_count = 0
-    t_email = 0
-    t_ipv4 = 0
-    t_api_key = 0
-    t_jwt = 0
-    t_phone = 0
+    t_email = t_ipv4 = t_api_key = t_jwt = t_phone = 0
 
     for doc_idx, raw_line in lines:
         obj = loads(raw_line)
@@ -254,26 +294,27 @@ def _process_lines_chunk_opt(
         c_email = c_ipv4 = c_api_key = c_jwt = c_phone = 0
         current = raw_text
         if current:
-            if "eyJ" in current:
-                current, c_jwt = subn_jwt(PLACEHOLDER_JWT, current)
+            if "ey" in current or "ew" in current:
+                current, c_jwt = replace_bounded(current, re_jwt, PLACEHOLDER_JWT, False)
                 t_jwt += c_jwt
             if (
                 "sk-" in current
+                or "sk_" in current
                 or "gh" in current
                 or "github_pat_" in current
                 or "AKIA" in current
                 or "ASIA" in current
             ):
-                current, c_api_key = subn_api(PLACEHOLDER_API_KEY, current)
+                current, c_api_key = replace_bounded(current, re_api, PLACEHOLDER_API_KEY, False)
                 t_api_key += c_api_key
             if "@" in current:
-                current, c_email = subn_email(PLACEHOLDER_EMAIL, current)
+                current, c_email = replace_bounded(current, re_email, PLACEHOLDER_EMAIL, False)
                 t_email += c_email
             if current.count(".") >= 3:
-                current, c_ipv4 = subn_ipv4(PLACEHOLDER_IPV4, current)
+                current, c_ipv4 = replace_bounded(current, re_ipv4, PLACEHOLDER_IPV4, True)
                 t_ipv4 += c_ipv4
-            if len(current) >= 12 and has_digit(current) is not None:
-                current, c_phone = subn_phone(PLACEHOLDER_PHONE, current)
+            if len(current) >= 9 and has_digit(current) is not None:
+                current, c_phone = replace_bounded(current, re_phone, PLACEHOLDER_PHONE, False)
                 t_phone += c_phone
         cleaned = current
         stats = {
@@ -528,7 +569,7 @@ def process_jsonl_python_opt_single(
     id_field: str | None = None,
     batch_size: int = 4096,
 ) -> dict[str, Any]:
-    """Optimized single-threaded Python (`orjson`, pre-filter regex, binary I/O)."""
+    """Optimized single-threaded Python (`orjson`, literal guards, binary I/O)."""
     if chunk_size <= 0 or overlap < 0 or overlap >= chunk_size:
         raise ValueError("invalid chunk parameters")
     if mode not in ("chars", "words"):
@@ -596,7 +637,7 @@ def process_jsonl_python_opt_multiprocessing(
     batch_size: int = 4096,
     max_workers: int | None = None,
 ) -> dict[str, Any]:
-    """Optimized multiprocessing Python (`orjson`, pre-filter regex, bytes IPC)."""
+    """Optimized multiprocessing Python (`orjson`, literal guards, bytes IPC)."""
     if chunk_size <= 0 or overlap < 0 or overlap >= chunk_size:
         raise ValueError("invalid chunk parameters")
     if mode not in ("chars", "words"):

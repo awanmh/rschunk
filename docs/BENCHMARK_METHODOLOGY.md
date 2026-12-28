@@ -25,7 +25,7 @@ All six engines enforce identical regex patterns, rule ordering, placeholders, s
 
 1. **`python_single`:** Original stdlib `json` + `re` (5 sequential `subn` passes), text-mode I/O.
 2. **`python_mp`:** Original `ProcessPoolExecutor` (20 forked workers), `json` + `re`, returning `list[str]` over IPC.
-3. **`python_opt_single`:** Optimized Python using **`orjson`**, binary 1 MiB buffered I/O, exact C-level literal pre-check guards (`"eyJ" in s`, `"@" in s`, `"sk-" in s`, `s.count(".") >= 3`, etc. — replacing an initial monolithic `|` regex that regressed CPython's backtracking `_sre` engine), and no double UTF-8 byte counting.
+3. **`python_opt_single`:** Optimized Python using **`orjson`**, binary 1 MiB buffered I/O, exact C-level literal pre-check guards (`"ey" in s`, `"@" in s`, `"sk-" in s`, `"sk_" in s`, `s.count(".") >= 3`, etc. — replacing an initial monolithic `|` regex that regressed CPython's backtracking `_sre` engine), and no double UTF-8 byte counting.
 4. **`python_opt_mp`:** Optimized `ProcessPoolExecutor` (20 forked workers) using `orjson`, binary 1 MiB buffered I/O, exact C-level literal guards, and returning one concatenated `bytes` blob per micro-batch to minimize IPC pickling overhead.
 5. **`rschunk_1t`:** Compiled `--release` Rust extension with `RAYON_NUM_THREADS=1` via the Python API.
 6. **`rschunk`:** Compiled `--release` Rust extension with Rayon (`RAYON_NUM_THREADS=20`, default) via the Python API.

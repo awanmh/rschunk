@@ -1,17 +1,17 @@
 {
-  "corpus_size": 31,
-  "scope_note": "Synthetic labeled evaluation measuring supported pattern-based detection including two documented hard-case limitations (5-octet IPv4-like strings and unformatted 10-digit phone numbers). Not a measure of comprehensive real-world PII detection.",
+  "corpus_size": 44,
+  "scope_note": "Synthetic labeled regression corpus covering supported pattern-based detection, underscore-boundary fixes, non-minified JWTs, E.164 phones, accented Latin emails, and one documented out-of-scope case (unformatted domestic 10-digit phone numbers). Not a measure of comprehensive real-world PII detection.",
   "micro_average": {
-    "tp": 27,
-    "fp": 1,
+    "tp": 42,
+    "fp": 0,
     "fn": 1,
-    "precision": 0.9643,
-    "recall": 0.9643,
-    "f1": 0.9643
+    "precision": 1.0,
+    "recall": 0.9767,
+    "f1": 0.9882
   },
   "per_category": {
     "jwt": {
-      "tp": 4,
+      "tp": 5,
       "fp": 0,
       "fn": 0,
       "precision": 1.0,
@@ -19,7 +19,7 @@
       "f1": 1.0
     },
     "api_key": {
-      "tp": 6,
+      "tp": 10,
       "fp": 0,
       "fn": 0,
       "precision": 1.0,
@@ -27,7 +27,7 @@
       "f1": 1.0
     },
     "email": {
-      "tp": 5,
+      "tp": 8,
       "fp": 0,
       "fn": 0,
       "precision": 1.0,
@@ -35,32 +35,25 @@
       "f1": 1.0
     },
     "ipv4": {
-      "tp": 7,
-      "fp": 1,
+      "tp": 12,
+      "fp": 0,
       "fn": 0,
-      "precision": 0.875,
+      "precision": 1.0,
       "recall": 1.0,
-      "f1": 0.9333
+      "f1": 1.0
     },
     "phone": {
-      "tp": 5,
+      "tp": 7,
       "fp": 0,
       "fn": 1,
       "precision": 1.0,
-      "recall": 0.8333,
-      "f1": 0.9091
+      "recall": 0.875,
+      "f1": 0.9333
     }
   },
   "known_mismatches": [
     {
-      "note": "known regex limitation (no lookaround)",
-      "category": "ipv4",
-      "type": "FP",
-      "expected": 0,
-      "predicted": 1
-    },
-    {
-      "note": "unformatted phone (known out-of-scope)",
+      "note": "unformatted domestic phone (documented out-of-scope)",
       "category": "phone",
       "type": "FN",
       "expected": 1,

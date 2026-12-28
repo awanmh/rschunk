@@ -1,130 +1,36 @@
-use std::borrow::Cow;
-use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::fs::File;
+use std::io::{BufReader, Write};
+use std::path::Path;
 use std::time::Instant;
 
 use rayon::prelude::*;
-use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde::de::DeserializeSeed;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::chunker::{chunk_text, for_each_char_chunk, validate_chunk_params, ChunkMode};
+use crate::chunker::{chunk_text, validate_chunk_params, CharChunkPlan, ChunkMode};
 use crate::error::RschunkError;
+use crate::io_util::{
+    open_output_target, paths_refer_to_same_file, read_line_bounded, IO_BUFFER_BYTES,
+};
+use crate::jsonl::FieldExtractor;
 use crate::redactor::{redact, RedactionStats};
 
 /// Default document-count limit per micro-batch for streaming JSONL processing.
-/// Bounds peak RAM while keeping Rayon worker threads saturated.
 pub const DEFAULT_BATCH_SIZE: usize = 4096;
 
 /// Default byte-size budget (8 MiB) per micro-batch for streaming JSONL processing.
-/// Prevents unbounded memory growth when documents are unusually large.
-/// A single document exceeding this budget is processed alone as a one-item batch.
 pub const DEFAULT_MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
-/// Buffer capacity for streaming file reader and writer (1 MiB).
-const IO_BUFFER_BYTES: usize = 1024 * 1024;
+/// Default maximum byte length for a single JSONL line (64 MiB, excluding line terminator).
+pub const DEFAULT_MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Retained capacity cap for reusable single-line buffer after an oversized record.
 const LINE_BUF_RETAIN_BYTES: usize = 64 * 1024;
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// Removes a temporary sibling output file if processing fails before commit.
-struct TempOutputGuard {
-    path: Option<PathBuf>,
-}
-
-impl TempOutputGuard {
-    fn commit(mut self, target: &Path) -> Result<(), RschunkError> {
-        let temp_path = self.path.take().expect("temp output path must exist");
-        if let Err(source) = fs::rename(&temp_path, target) {
-            let _ = fs::remove_file(&temp_path);
-            return Err(RschunkError::Io {
-                path: target.display().to_string(),
-                source,
-            });
-        }
-        Ok(())
-    }
-}
-
-impl Drop for TempOutputGuard {
-    fn drop(&mut self) {
-        if let Some(ref temp_path) = self.path {
-            let _ = fs::remove_file(temp_path);
-        }
-    }
-}
-
-fn paths_refer_to_same_file(input_path: &Path, output_path: &Path) -> bool {
-    if input_path == output_path {
-        return true;
-    }
-    if let (Ok(in_canon), Ok(out_canon)) =
-        (fs::canonicalize(input_path), fs::canonicalize(output_path))
-    {
-        if in_canon == out_canon {
-            return true;
-        }
-    }
-    same_file::is_same_file(input_path, output_path).unwrap_or(false)
-}
-
-fn open_output_target(output_path: &Path) -> Result<(File, Option<TempOutputGuard>), RschunkError> {
-    // Allow writing directly to non-regular special files (e.g. /dev/null, FIFOs).
-    if let Ok(meta) = fs::metadata(output_path) {
-        if !meta.file_type().is_file() {
-            let file = File::create(output_path).map_err(|source| RschunkError::Io {
-                path: output_path.display().to_string(),
-                source,
-            })?;
-            return Ok((file, None));
-        }
-    }
-
-    let parent = match output_path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    let pid = std::process::id();
-
-    for _ in 0..64 {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let temp_path = parent.join(format!(".rschunk.{pid}.{seq}.tmp"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-        {
-            Ok(file) => {
-                return Ok((
-                    file,
-                    Some(TempOutputGuard {
-                        path: Some(temp_path),
-                    }),
-                ));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(source) => {
-                return Err(RschunkError::Io {
-                    path: output_path.display().to_string(),
-                    source,
-                });
-            }
-        }
-    }
-
-    Err(RschunkError::Io {
-        path: output_path.display().to_string(),
-        source: std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "failed to allocate unique temporary output file",
-        ),
-    })
-}
+/// Per-line JSONL wrapper overhead estimate (bytes) used to size buffers and
+/// route high-amplification lines directly to the streaming writer.
+const CHUNK_WRAPPER_ESTIMATE_BYTES: usize = 128;
 
 /// A single sanitized chunk record with document metadata.
 #[derive(Debug, Clone, Serialize)]
@@ -136,7 +42,7 @@ pub struct ChunkRecord {
     pub redaction_stats: RedactionStats,
 }
 
-/// Borrowed counterpart of [`ChunkRecord`] for zero-copy JSON serialization.
+/// Borrowed counterpart of [`ChunkRecord`] for allocation-free chunk serialization.
 #[derive(Serialize)]
 struct ChunkRecordRef<'a> {
     doc_id: &'a Value,
@@ -155,6 +61,47 @@ pub struct FileProcessSummary {
     pub bytes_written: u64,
     pub redaction_stats: RedactionStats,
     pub elapsed_seconds: f64,
+}
+
+/// Configuration for [`process_jsonl_file`].
+#[derive(Debug, Clone, Copy)]
+pub struct PipelineOptions<'a> {
+    pub text_field: &'a str,
+    pub id_field: Option<&'a str>,
+    pub chunk_size: usize,
+    pub overlap: usize,
+    pub mode: ChunkMode,
+    pub batch_size: usize,
+    pub max_batch_bytes: usize,
+    pub max_line_bytes: usize,
+    pub fsync: bool,
+}
+
+impl<'a> PipelineOptions<'a> {
+    pub fn validate(&self) -> Result<(), RschunkError> {
+        validate_chunk_params(self.chunk_size, self.overlap)?;
+        if self.text_field.is_empty() {
+            return Err(RschunkError::InvalidArgument(
+                "text_field must be non-empty".to_owned(),
+            ));
+        }
+        if self.batch_size == 0 {
+            return Err(RschunkError::InvalidArgument(
+                "batch_size must be greater than 0".to_owned(),
+            ));
+        }
+        if self.max_batch_bytes == 0 {
+            return Err(RschunkError::InvalidArgument(
+                "max_batch_bytes must be greater than 0".to_owned(),
+            ));
+        }
+        if self.max_line_bytes == 0 {
+            return Err(RschunkError::InvalidArgument(
+                "max_line_bytes must be greater than 0".to_owned(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Process an in-memory batch of texts in parallel using Rayon.
@@ -199,206 +146,65 @@ pub fn process_batch(
     Ok(flattened)
 }
 
-/// Extracted fields from one JSONL object without building a full DOM tree.
-struct ExtractedFields<'de> {
-    text: Option<Cow<'de, str>>,
-    id: Option<Value>,
-}
-
-/// Zero-copy `Cow<'de, str>` deserializer (unlike std serde's `Cow` impl,
-/// which always allocates `Owned`).
-struct BorrowedCowStr<'de>(Cow<'de, str>);
-
-impl<'de> de::Deserialize<'de> for BorrowedCowStr<'de> {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct CowVisitor;
-        impl<'de> Visitor<'de> for CowVisitor {
-            type Value = BorrowedCowStr<'de>;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON string")
-            }
-
-            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
-                Ok(BorrowedCowStr(Cow::Borrowed(v)))
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(BorrowedCowStr(Cow::Owned(v.to_owned())))
-            }
-
-            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
-                Ok(BorrowedCowStr(Cow::Owned(v)))
-            }
-        }
-        deserializer.deserialize_str(CowVisitor)
-    }
-}
-
-/// Extracts a string value without allocating on unescaped JSON strings;
-/// returns `None` for non-string JSON types.
-struct MaybeBorrowedStr;
-
-impl<'de> de::DeserializeSeed<'de> for MaybeBorrowedStr {
-    type Value = Option<Cow<'de, str>>;
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct AnyVisitor;
-        impl<'de> Visitor<'de> for AnyVisitor {
-            type Value = Option<Cow<'de, str>>;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("any JSON value")
-            }
-
-            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
-                Ok(Some(Cow::Borrowed(v)))
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(Some(Cow::Owned(v.to_owned())))
-            }
-
-            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
-                Ok(Some(Cow::Owned(v)))
-            }
-
-            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-
-            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-
-            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-
-            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-
-            fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-                d.deserialize_any(self)
-            }
-
-            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(None)
-            }
-
-            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(None)
-            }
-        }
-        deserializer.deserialize_any(AnyVisitor)
-    }
-}
-
-struct FieldExtractor<'a> {
-    text_field: &'a str,
-    id_field: Option<&'a str>,
-}
-
-impl<'de, 'a> de::DeserializeSeed<'de> for FieldExtractor<'a> {
-    type Value = ExtractedFields<'de>;
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct ExtractVisitor<'a> {
-            text_field: &'a str,
-            id_field: Option<&'a str>,
-        }
-
-        impl<'de, 'a> Visitor<'de> for ExtractVisitor<'a> {
-            type Value = ExtractedFields<'de>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a JSON object")
-            }
-
-            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
-            where
-                M: MapAccess<'de>,
-            {
-                let mut text = None;
-                let mut id = None;
-
-                while let Some(key) = map.next_key::<BorrowedCowStr<'de>>()? {
-                    if key.0.as_ref() == self.text_field {
-                        text = map.next_value_seed(MaybeBorrowedStr)?;
-                    } else if self.id_field == Some(key.0.as_ref()) {
-                        let val: Value = map.next_value()?;
-                        id = Some(val);
-                    } else {
-                        let _: IgnoredAny = map.next_value()?;
-                    }
-                }
-
-                Ok(ExtractedFields { text, id })
-            }
-        }
-
-        deserializer.deserialize_map(ExtractVisitor {
-            text_field: self.text_field,
-            id_field: self.id_field,
-        })
-    }
-}
-
 struct ProcessedLine {
     encoded_chunks: Vec<u8>,
     chunk_count: usize,
     stats: RedactionStats,
 }
 
-struct LineConfig<'a> {
-    text_field: &'a str,
-    id_field: Option<&'a str>,
-    chunk_size: usize,
-    overlap: usize,
-    mode: ChunkMode,
+#[inline]
+fn write_chunk_record<W: Write>(
+    sink: &mut W,
+    doc_id: &Value,
+    chunk_index: usize,
+    total_chunks: usize,
+    text: &str,
+    stats: RedactionStats,
+) -> Result<(), RschunkError> {
+    let record = ChunkRecordRef {
+        doc_id,
+        chunk_index,
+        total_chunks,
+        text,
+        redaction_stats: stats,
+    };
+    serde_json::to_writer(&mut *sink, &record)?;
+    sink.write_all(b"\n").map_err(|source| RschunkError::Io {
+        path: "<output>".to_owned(),
+        source,
+    })?;
+    Ok(())
 }
 
-#[inline]
-fn count_windows(len: usize, chunk_size: usize, overlap: usize) -> usize {
-    if len == 0 {
-        0
-    } else if len <= chunk_size {
-        1
-    } else {
-        (len - chunk_size).div_ceil(chunk_size - overlap) + 1
+/// Counting writer adapter so direct-streaming single-line writes track exact bytes written.
+struct CountingWriter<'a, W: Write> {
+    inner: &'a mut W,
+    written: u64,
+    path_label: &'a str,
+}
+
+impl<W: Write> Write for CountingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 
-fn process_one_line(
+fn parse_and_extract<'a>(
     line_number: usize,
     doc_index: usize,
-    raw_line: &str,
-    cfg: &LineConfig<'_>,
-) -> Result<ProcessedLine, RschunkError> {
+    raw_line: &'a str,
+    opts: &PipelineOptions<'_>,
+) -> Result<(std::borrow::Cow<'a, str>, Value), RschunkError> {
     let mut de = serde_json::Deserializer::from_str(raw_line);
     let extracted = FieldExtractor {
-        text_field: cfg.text_field,
-        id_field: cfg.id_field,
+        text_field: opts.text_field,
+        id_field: opts.id_field,
     }
     .deserialize(&mut de)
     .map_err(|err| RschunkError::JsonParse {
@@ -412,74 +218,85 @@ fn process_one_line(
     })?;
 
     let raw_text = extracted.text.ok_or_else(|| RschunkError::InvalidField {
-        field: cfg.text_field.to_owned(),
+        field: opts.text_field.to_owned(),
         line: line_number,
     })?;
 
     let doc_id = extracted.id.unwrap_or_else(|| Value::from(doc_index));
+    Ok((raw_text, doc_id))
+}
 
+fn emit_chunks<W: Write>(
+    sink: &mut W,
+    doc_id: &Value,
+    cleaned_ref: &str,
+    stats: RedactionStats,
+    opts: &PipelineOptions<'_>,
+) -> Result<usize, RschunkError> {
+    if cleaned_ref.trim().is_empty() {
+        return Ok(0);
+    }
+    match opts.mode {
+        ChunkMode::Chars => {
+            let plan = CharChunkPlan::new(cleaned_ref, opts.chunk_size, opts.overlap);
+            let total_chunks = plan.total_chunks();
+            let mut chunk_index = 0usize;
+            let mut err_slot: Option<RschunkError> = None;
+            plan.for_each(opts.chunk_size, opts.overlap, |slice| {
+                if err_slot.is_some() {
+                    return;
+                }
+                if let Err(err) =
+                    write_chunk_record(sink, doc_id, chunk_index, total_chunks, slice, stats)
+                {
+                    err_slot = Some(err);
+                    return;
+                }
+                chunk_index += 1;
+            });
+            if let Some(err) = err_slot {
+                return Err(err);
+            }
+            Ok(total_chunks)
+        }
+        ChunkMode::Words => {
+            let chunks = chunk_text(cleaned_ref, opts.chunk_size, opts.overlap, opts.mode)?;
+            let total_chunks = chunks.len();
+            for (chunk_index, text) in chunks.iter().enumerate() {
+                write_chunk_record(sink, doc_id, chunk_index, total_chunks, text, stats)?;
+            }
+            Ok(total_chunks)
+        }
+    }
+}
+
+fn process_one_line(
+    line_number: usize,
+    doc_index: usize,
+    raw_line: &str,
+    opts: &PipelineOptions<'_>,
+) -> Result<ProcessedLine, RschunkError> {
+    let (raw_text, doc_id) = parse_and_extract(line_number, doc_index, raw_line, opts)?;
     let (cleaned, stats) = redact(raw_text.as_ref());
     let cleaned_ref = cleaned.as_ref();
 
-    let mut encoded_chunks = Vec::with_capacity(cleaned_ref.len() + 256);
-    let mut ser_err: Option<serde_json::Error> = None;
-    let chunk_count;
-
-    if cleaned_ref.trim().is_empty() {
-        chunk_count = 0;
+    let est_chunks = if matches!(opts.mode, ChunkMode::Chars) {
+        let step = opts.chunk_size - opts.overlap;
+        cleaned_ref.len().div_ceil(step).max(1)
     } else {
-        match cfg.mode {
-            ChunkMode::Chars => {
-                let char_len = if cleaned_ref.is_ascii() {
-                    cleaned_ref.len()
-                } else {
-                    cleaned_ref.chars().count()
-                };
-                let total_chunks = count_windows(char_len, cfg.chunk_size, cfg.overlap);
-                let mut chunk_index = 0usize;
-                for_each_char_chunk(cleaned_ref, cfg.chunk_size, cfg.overlap, |slice| {
-                    if ser_err.is_some() {
-                        return;
-                    }
-                    let record = ChunkRecordRef {
-                        doc_id: &doc_id,
-                        chunk_index,
-                        total_chunks,
-                        text: slice,
-                        redaction_stats: stats,
-                    };
-                    if let Err(err) = serde_json::to_writer(&mut encoded_chunks, &record) {
-                        ser_err = Some(err);
-                        return;
-                    }
-                    encoded_chunks.push(b'\n');
-                    chunk_index += 1;
-                });
-                chunk_count = total_chunks;
-            }
-            ChunkMode::Words => {
-                let chunks = chunk_text(cleaned_ref, cfg.chunk_size, cfg.overlap, cfg.mode)?;
-                let total_chunks = chunks.len();
-                for (chunk_index, text) in chunks.iter().enumerate() {
-                    let record = ChunkRecordRef {
-                        doc_id: &doc_id,
-                        chunk_index,
-                        total_chunks,
-                        text,
-                        redaction_stats: stats,
-                    };
-                    serde_json::to_writer(&mut encoded_chunks, &record)?;
-                    encoded_chunks.push(b'\n');
-                }
-                chunk_count = total_chunks;
-            }
-        }
-    }
+        1
+    };
+    let est_cap = cleaned_ref
+        .len()
+        .saturating_add(est_chunks.saturating_mul(CHUNK_WRAPPER_ESTIMATE_BYTES))
+        .min(opts.max_batch_bytes);
+    let mut encoded_chunks = Vec::with_capacity(if cleaned_ref.trim().is_empty() {
+        0
+    } else {
+        est_cap
+    });
 
-    if let Some(err) = ser_err {
-        return Err(err.into());
-    }
-
+    let chunk_count = emit_chunks(&mut encoded_chunks, &doc_id, cleaned_ref, stats, opts)?;
     Ok(ProcessedLine {
         encoded_chunks,
         chunk_count,
@@ -487,42 +304,70 @@ fn process_one_line(
     })
 }
 
+/// Process a single line by streaming its JSONL chunks directly into the writer,
+/// avoiding buffering amplified output (e.g. tiny `chunk_size` with high `overlap`).
+fn stream_one_line_direct<W: Write>(
+    line_number: usize,
+    doc_index: usize,
+    raw_line: &str,
+    opts: &PipelineOptions<'_>,
+    writer: &mut W,
+    path_label: &str,
+) -> Result<(usize, u64, RedactionStats), RschunkError> {
+    let (raw_text, doc_id) = parse_and_extract(line_number, doc_index, raw_line, opts)?;
+    let (cleaned, stats) = redact(raw_text.as_ref());
+    let mut counting = CountingWriter {
+        inner: writer,
+        written: 0,
+        path_label,
+    };
+    let chunk_count = emit_chunks(&mut counting, &doc_id, cleaned.as_ref(), stats, opts).map_err(
+        |err| match err {
+            RschunkError::Io { source, .. } => RschunkError::Io {
+                path: counting.path_label.to_owned(),
+                source,
+            },
+            other => other,
+        },
+    )?;
+    Ok((chunk_count, counting.written, stats))
+}
+
+/// Heuristic: estimate worst-case character-mode output amplification for a raw line.
+/// When a single line could expand substantially, stream it directly instead of
+/// buffering it alongside a parallel micro-batch.
+#[inline]
+fn should_stream_direct(trimmed_len: usize, opts: &PipelineOptions<'_>) -> bool {
+    if trimmed_len >= opts.max_batch_bytes {
+        return true;
+    }
+    if matches!(opts.mode, ChunkMode::Chars) {
+        let step = opts.chunk_size - opts.overlap;
+        let est_chunks = trimmed_len.div_ceil(step);
+        let est_bytes = est_chunks.saturating_mul(opts.chunk_size.saturating_add(128));
+        // If a single line's estimated output exceeds 1 MiB AND expands > 8x, stream directly.
+        return est_bytes > 1024 * 1024 && est_bytes > trimmed_len.saturating_mul(8);
+    }
+    false
+}
+
 /// Stream a JSONL file to disk while parallelizing parsing, redaction, chunking,
 /// and output serialization across Rayon worker threads in bounded micro-batches.
 ///
-/// Batches flush when either `batch_size` documents or `max_batch_bytes` of raw
-/// input bytes is reached. A single document larger than `max_batch_bytes` is
-/// processed alone as a one-item batch. Output is written to a sibling temporary
-/// file and atomically renamed into place on success so failures never leave
-/// partial output at `output_path`.
-#[allow(clippy::too_many_arguments)]
+/// Safety and resource behavior:
+/// - Rejects identical `input_path` and `output_path` (including symlinks and hardlinks).
+/// - Writes regular files and symlinks via `tempfile::NamedTempFile::new_in` (`O_EXCL`,
+///   mode `0600` on Unix, RAII cleanup on failure) and atomically renames on success;
+///   symlink destinations are replaced rather than followed.
+/// - Enforces `max_line_bytes`, `batch_size`, and `max_batch_bytes`.
+/// - Streams oversized or high-amplification single records directly to `BufWriter`.
+/// - Only `text_field` is redacted; `id_field` passes through verbatim.
 pub fn process_jsonl_file(
     input_path: &str,
     output_path: &str,
-    text_field: &str,
-    chunk_size: usize,
-    overlap: usize,
-    mode: ChunkMode,
-    id_field: Option<&str>,
-    batch_size: usize,
-    max_batch_bytes: usize,
+    opts: &PipelineOptions<'_>,
 ) -> Result<FileProcessSummary, RschunkError> {
-    validate_chunk_params(chunk_size, overlap)?;
-    if text_field.is_empty() {
-        return Err(RschunkError::InvalidArgument(
-            "text_field must be non-empty".to_owned(),
-        ));
-    }
-    if batch_size == 0 {
-        return Err(RschunkError::InvalidArgument(
-            "batch_size must be greater than 0".to_owned(),
-        ));
-    }
-    if max_batch_bytes == 0 {
-        return Err(RschunkError::InvalidArgument(
-            "max_batch_bytes must be greater than 0".to_owned(),
-        ));
-    }
+    opts.validate()?;
 
     let in_path = Path::new(input_path);
     let out_path = Path::new(output_path);
@@ -538,19 +383,19 @@ pub fn process_jsonl_file(
         path: input_path.to_owned(),
         source,
     })?;
-    let (output_file, temp_guard) = open_output_target(out_path)?;
+    let mut output = open_output_target(out_path)?;
+    let write_label = output.write_path_label().to_owned();
 
     let mut reader = BufReader::with_capacity(IO_BUFFER_BYTES, input_file);
-    let mut writer = BufWriter::with_capacity(IO_BUFFER_BYTES, output_file);
 
-    // Contiguous reusable arena for the current micro-batch (zero per-line mallocs).
-    let initial_arena = batch_size
+    let initial_arena = opts
+        .batch_size
         .min(8192)
         .saturating_mul(256)
-        .min(max_batch_bytes);
+        .min(opts.max_batch_bytes);
     let mut batch_data = String::with_capacity(initial_arena);
     let mut batch_meta: Vec<(usize, usize, usize, usize)> =
-        Vec::with_capacity(batch_size.min(8192));
+        Vec::with_capacity(opts.batch_size.min(8192));
     let mut line_buf = String::new();
     let mut line_number = 0usize;
     let mut doc_index = 0usize;
@@ -559,17 +404,9 @@ pub fn process_jsonl_file(
     let mut chunks_written = 0usize;
     let mut total_stats = RedactionStats::default();
 
-    let line_cfg = LineConfig {
-        text_field,
-        id_field,
-        chunk_size,
-        overlap,
-        mode,
-    };
-
     let flush_batch = |batch_data: &mut String,
                        batch_meta: &mut Vec<(usize, usize, usize, usize)>,
-                       writer: &mut BufWriter<File>,
+                       writer: &mut std::io::BufWriter<File>,
                        chunks_written: &mut usize,
                        bytes_written: &mut u64,
                        total_stats: &mut RedactionStats|
@@ -581,7 +418,7 @@ pub fn process_jsonl_file(
         let buf = batch_data.as_str();
         let results: Result<Vec<ProcessedLine>, RschunkError> = batch_meta
             .par_iter()
-            .map(|&(ln, idx, s, e)| process_one_line(ln, idx, &buf[s..e], &line_cfg))
+            .map(|&(ln, idx, s, e)| process_one_line(ln, idx, &buf[s..e], opts))
             .collect();
 
         for processed in results? {
@@ -589,7 +426,7 @@ pub fn process_jsonl_file(
                 writer
                     .write_all(&processed.encoded_chunks)
                     .map_err(|source| RschunkError::Io {
-                        path: output_path.to_owned(),
+                        path: write_label.clone(),
                         source,
                     })?;
                 *bytes_written += processed.encoded_chunks.len() as u64;
@@ -600,23 +437,23 @@ pub fn process_jsonl_file(
 
         batch_data.clear();
         batch_meta.clear();
-        if batch_data.capacity() > max_batch_bytes.saturating_mul(2) {
-            batch_data.shrink_to(max_batch_bytes);
+        if batch_data.capacity() > opts.max_batch_bytes.saturating_mul(2) {
+            batch_data.shrink_to(opts.max_batch_bytes);
         }
         Ok(())
     };
 
     loop {
-        line_buf.clear();
-        if line_buf.capacity() > max_batch_bytes {
-            line_buf.shrink_to(LINE_BUF_RETAIN_BYTES.min(max_batch_bytes));
+        if line_buf.capacity() > opts.max_batch_bytes {
+            line_buf.shrink_to(LINE_BUF_RETAIN_BYTES.min(opts.max_batch_bytes));
         }
-        let n = reader
-            .read_line(&mut line_buf)
-            .map_err(|source| RschunkError::Io {
-                path: input_path.to_owned(),
-                source,
-            })?;
+        let n = read_line_bounded(
+            &mut reader,
+            &mut line_buf,
+            opts.max_line_bytes,
+            line_number + 1,
+            input_path,
+        )?;
         if n == 0 {
             break;
         }
@@ -628,13 +465,37 @@ pub fn process_jsonl_file(
         }
 
         let trimmed = line_buf.trim_end_matches(['\r', '\n']);
+        if should_stream_direct(trimmed.len(), opts) {
+            flush_batch(
+                &mut batch_data,
+                &mut batch_meta,
+                &mut output.writer,
+                &mut chunks_written,
+                &mut bytes_written,
+                &mut total_stats,
+            )?;
+            let (count, written, st) = stream_one_line_direct(
+                line_number,
+                doc_index,
+                trimmed,
+                opts,
+                &mut output.writer,
+                &write_label,
+            )?;
+            chunks_written += count;
+            bytes_written += written;
+            total_stats.add_assign(&st);
+            doc_index += 1;
+            continue;
+        }
+
         if !batch_meta.is_empty()
-            && batch_data.len().saturating_add(trimmed.len()) > max_batch_bytes
+            && batch_data.len().saturating_add(trimmed.len()) > opts.max_batch_bytes
         {
             flush_batch(
                 &mut batch_data,
                 &mut batch_meta,
-                &mut writer,
+                &mut output.writer,
                 &mut chunks_written,
                 &mut bytes_written,
                 &mut total_stats,
@@ -647,11 +508,11 @@ pub fn process_jsonl_file(
         batch_meta.push((line_number, doc_index, s, e));
         doc_index += 1;
 
-        if batch_meta.len() >= batch_size || batch_data.len() >= max_batch_bytes {
+        if batch_meta.len() >= opts.batch_size || batch_data.len() >= opts.max_batch_bytes {
             flush_batch(
                 &mut batch_data,
                 &mut batch_meta,
-                &mut writer,
+                &mut output.writer,
                 &mut chunks_written,
                 &mut bytes_written,
                 &mut total_stats,
@@ -662,21 +523,13 @@ pub fn process_jsonl_file(
     flush_batch(
         &mut batch_data,
         &mut batch_meta,
-        &mut writer,
+        &mut output.writer,
         &mut chunks_written,
         &mut bytes_written,
         &mut total_stats,
     )?;
 
-    writer.flush().map_err(|source| RschunkError::Io {
-        path: output_path.to_owned(),
-        source,
-    })?;
-    drop(writer);
-
-    if let Some(guard) = temp_guard {
-        guard.commit(out_path)?;
-    }
+    output.finish(out_path, opts.fsync)?;
 
     Ok(FileProcessSummary {
         documents_processed: doc_index,
@@ -693,6 +546,24 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    fn default_opts<'a>(
+        text_field: &'a str,
+        chunk_size: usize,
+        overlap: usize,
+    ) -> PipelineOptions<'a> {
+        PipelineOptions {
+            text_field,
+            id_field: None,
+            chunk_size,
+            overlap,
+            mode: ChunkMode::Chars,
+            batch_size: DEFAULT_BATCH_SIZE,
+            max_batch_bytes: DEFAULT_MAX_BATCH_BYTES,
+            max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+            fsync: false,
+        }
+    }
 
     #[test]
     fn batch_processing_preserves_order_and_stats() {
@@ -731,16 +602,15 @@ mod tests {
         input.flush().unwrap();
 
         let output = NamedTempFile::new().unwrap();
+        let mut opts = default_opts("text", 30, 5);
+        opts.id_field = Some("id");
+        opts.batch_size = 1;
+        opts.fsync = true;
+
         let summary = process_jsonl_file(
             input.path().to_str().unwrap(),
             output.path().to_str().unwrap(),
-            "text",
-            30,
-            5,
-            ChunkMode::Chars,
-            Some("id"),
-            1,
-            DEFAULT_MAX_BATCH_BYTES,
+            &opts,
         )
         .unwrap();
 
@@ -767,17 +637,13 @@ mod tests {
         writeln!(input, r#"{{"wrong_field": "hello"}}"#).unwrap();
         input.flush().unwrap();
         let output = NamedTempFile::new().unwrap();
+        let mut opts = default_opts("text", 100, 10);
+        opts.batch_size = 16;
 
         let err = process_jsonl_file(
             input.path().to_str().unwrap(),
             output.path().to_str().unwrap(),
-            "text",
-            100,
-            10,
-            ChunkMode::Chars,
-            None,
-            16,
-            DEFAULT_MAX_BATCH_BYTES,
+            &opts,
         )
         .unwrap_err();
 
@@ -791,19 +657,9 @@ mod tests {
         writeln!(input, "{original}").unwrap();
         input.flush().unwrap();
         let path = input.path().to_str().unwrap();
+        let opts = default_opts("text", 50, 5);
 
-        let err = process_jsonl_file(
-            path,
-            path,
-            "text",
-            50,
-            5,
-            ChunkMode::Chars,
-            None,
-            16,
-            DEFAULT_MAX_BATCH_BYTES,
-        )
-        .unwrap_err();
+        let err = process_jsonl_file(path, path, &opts).unwrap_err();
 
         assert!(matches!(err, RschunkError::InvalidArgument(_)));
         assert_eq!(
@@ -822,17 +678,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out_path = dir.path().join("existing.jsonl");
         std::fs::write(&out_path, "ORIGINAL_CONTENT").unwrap();
+        let mut opts = default_opts("text", 50, 5);
+        opts.batch_size = 1;
 
         let err = process_jsonl_file(
             input.path().to_str().unwrap(),
             out_path.to_str().unwrap(),
-            "text",
-            50,
-            5,
-            ChunkMode::Chars,
-            None,
-            1,
-            DEFAULT_MAX_BATCH_BYTES,
+            &opts,
         )
         .unwrap_err();
 
@@ -841,12 +693,11 @@ mod tests {
             std::fs::read_to_string(&out_path).unwrap(),
             "ORIGINAL_CONTENT"
         );
-        let leftover: Vec<_> = std::fs::read_dir(dir.path())
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
-        assert!(leftover.is_empty(), "temp file leaked: {leftover:?}");
+        assert_eq!(entries.len(), 1, "temp file leaked: {entries:?}");
     }
 
     #[test]
@@ -859,16 +710,14 @@ mod tests {
         input.flush().unwrap();
 
         let output = NamedTempFile::new().unwrap();
+        let mut opts = default_opts("text", 100, 20);
+        opts.batch_size = 100;
+        opts.max_batch_bytes = 64;
+
         let summary = process_jsonl_file(
             input.path().to_str().unwrap(),
             output.path().to_str().unwrap(),
-            "text",
-            100,
-            20,
-            ChunkMode::Chars,
-            None,
-            100,
-            64,
+            &opts,
         )
         .unwrap();
 
@@ -877,19 +726,32 @@ mod tests {
     }
 
     #[test]
+    fn streaming_jsonl_rejects_line_exceeding_max_line_bytes() {
+        let mut input = NamedTempFile::new().unwrap();
+        writeln!(input, r#"{{"text": "{}"}}"#, "a".repeat(200)).unwrap();
+        input.flush().unwrap();
+        let output = NamedTempFile::new().unwrap();
+        let mut opts = default_opts("text", 50, 10);
+        opts.max_line_bytes = 64;
+
+        let err = process_jsonl_file(
+            input.path().to_str().unwrap(),
+            output.path().to_str().unwrap(),
+            &opts,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RschunkError::InvalidArgument(_)));
+    }
+
+    #[test]
     fn streaming_jsonl_empty_file_succeeds() {
         let input = NamedTempFile::new().unwrap();
         let output = NamedTempFile::new().unwrap();
+        let opts = default_opts("text", 100, 10);
         let summary = process_jsonl_file(
             input.path().to_str().unwrap(),
             output.path().to_str().unwrap(),
-            "text",
-            100,
-            10,
-            ChunkMode::Chars,
-            None,
-            16,
-            DEFAULT_MAX_BATCH_BYTES,
+            &opts,
         )
         .unwrap();
         assert_eq!(summary.documents_processed, 0);
@@ -898,36 +760,83 @@ mod tests {
     }
 
     #[test]
-    fn rejects_zero_batch_limits() {
+    fn rejects_zero_batch_and_line_limits() {
         let input = NamedTempFile::new().unwrap();
         let output = NamedTempFile::new().unwrap();
+        let mut opts = default_opts("text", 100, 10);
+        opts.batch_size = 0;
         assert!(matches!(
             process_jsonl_file(
                 input.path().to_str().unwrap(),
                 output.path().to_str().unwrap(),
-                "text",
-                100,
-                10,
-                ChunkMode::Chars,
-                None,
-                0,
-                1024,
+                &opts,
             ),
             Err(RschunkError::InvalidArgument(_))
         ));
+
+        let mut opts = default_opts("text", 100, 10);
+        opts.max_batch_bytes = 0;
         assert!(matches!(
             process_jsonl_file(
                 input.path().to_str().unwrap(),
                 output.path().to_str().unwrap(),
-                "text",
-                100,
-                10,
-                ChunkMode::Chars,
-                None,
-                16,
-                0,
+                &opts,
             ),
             Err(RschunkError::InvalidArgument(_))
         ));
+
+        let mut opts = default_opts("text", 100, 10);
+        opts.max_line_bytes = 0;
+        assert!(matches!(
+            process_jsonl_file(
+                input.path().to_str().unwrap(),
+                output.path().to_str().unwrap(),
+                &opts,
+            ),
+            Err(RschunkError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn amplification_line_streams_directly_with_exact_count() {
+        let mut input = NamedTempFile::new().unwrap();
+        let body = "x".repeat(20_000);
+        writeln!(input, r#"{{"text": "{body}"}}"#).unwrap();
+        input.flush().unwrap();
+        let output = NamedTempFile::new().unwrap();
+        let opts = default_opts("text", 2, 1);
+        assert!(should_stream_direct(body.len() + 12, &opts));
+
+        let summary = process_jsonl_file(
+            input.path().to_str().unwrap(),
+            output.path().to_str().unwrap(),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(summary.documents_processed, 1);
+        assert_eq!(summary.chunks_written, 19_999);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_file_permissions_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut input = NamedTempFile::new().unwrap();
+        writeln!(input, r#"{{"text": "alice@example.com"}}"#).unwrap();
+        input.flush().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let out_path = dir.path().join("private_out.jsonl");
+        let opts = default_opts("text", 64, 8);
+        process_jsonl_file(
+            input.path().to_str().unwrap(),
+            out_path.to_str().unwrap(),
+            &opts,
+        )
+        .unwrap();
+
+        let mode = std::fs::metadata(&out_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected 0600 permissions, got {mode:o}");
     }
 }

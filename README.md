@@ -91,8 +91,8 @@ All functions release the Python GIL during Rust execution (`py.allow_threads`).
   Deterministically splits non-blank text into sliding windows (`0 <= overlap < chunk_size`). Empty/whitespace-only inputs yield `[]`.
 - **`process_batch(texts: list[str], chunk_size: int, overlap: int, mode: Literal["chars", "words"] = "chars") -> list[ChunkRecord]`**
   Processes an in-memory batch in parallel via Rayon. Note: Python `list[str] -> Vec<String>` and `Vec<ChunkRecord> -> list[dict]` conversions occur under the GIL, making `process_jsonl_file` significantly faster for large corpora.
-- **`process_jsonl_file(input_path, output_path, text_field, chunk_size, overlap, mode="chars", id_field=None, batch_size=4096, max_batch_bytes=8_388_608) -> FileProcessSummary`**
-  Streams JSONL input to a sibling temporary file and atomically renames it to `output_path` on success (direct write for non-regular targets such as `/dev/null`). Rejects identical input/output paths (including symlinks and hardlinks) with `ValueError`. Returns `documents_processed`, `chunks_written`, `bytes_read`, `bytes_written`, `redaction_stats`, and `elapsed_seconds`.
+- **`process_jsonl_file(input_path, output_path, text_field, chunk_size, overlap, mode="chars", id_field=None, batch_size=4096, max_batch_bytes=8_388_608, max_line_bytes=67_108_864, fsync=False) -> FileProcessSummary`**
+  Streams JSONL input via a sibling `tempfile::NamedTempFile` (`O_EXCL`, mode `0600` on Unix) and atomically renames it to `output_path` on success (replacing symlinks rather than following them; direct write for non-regular special targets such as `/dev/null`). Rejects identical input/output paths (including symlinks and hardlinks) with `ValueError`. Only `text_field` is redacted; `id_field` passes through verbatim. Set `fsync=True` to call `sync_all()` before rename. Returns `documents_processed`, `chunks_written`, `bytes_read`, `bytes_written`, `redaction_stats`, and `elapsed_seconds`.
   - Set `RAYON_NUM_THREADS` before the first parallel call to tune worker count (e.g., `RAYON_NUM_THREADS=8` peaked fastest on the 20-thread hybrid CPU tested below).
 
 ---
@@ -119,12 +119,12 @@ flowchart LR
 | Category | Examples | Placeholder |
 | --- | --- | --- |
 | **JWT Tokens** | `header.payload.signature` (`eyJ...`) | `[REDACTED_JWT]` |
-| **API Keys** | `sk-...`, `sk-proj-...`, `ghp_...`, `github_pat_...`, AWS `AKIA...` / `ASIA...` | `[REDACTED_API_KEY]` |
-| **Email Addresses** | `alice.smith+ops@sub.example.co.uk` | `[REDACTED_EMAIL]` |
-| **IPv4 Addresses** | Valid octets `0–255` (skips `999.999.1.1`, `v1.2.3.4`) | `[REDACTED_IP]` |
-| **Phone Numbers** | `+1-415-555-0199`, `(212) 555-0147`, `650.555.0123`, `+44 20 7946 0958` | `[REDACTED_PHONE]` |
+| **API Keys** | `sk-...`, `sk-proj-...`, `sk_live_...`, `sk_test_...`, `ghp_...`, `github_pat_...`, AWS `AKIA...` / `ASIA...` | `[REDACTED_API_KEY]` |
+| **Email Addresses** | `alice.smith+ops@sub.example.co.uk`, `müller@bücher.de` | `[REDACTED_EMAIL]` |
+| **IPv4 Addresses** | Valid octets `0–255` (skips `999.999.1.1`, `v1.2.3.4`, `1.2.3.4.5`) | `[REDACTED_IP]` |
+| **Phone Numbers** | `+1-415-555-0199`, `(212) 555-0147`, `650.555.0123`, `+44 20 7946 0958`, `+6281234567890` | `[REDACTED_PHONE]` |
 
-Rules run in order `JWT → API key → email → IPv4 → phone` so structured tokens are not partially corrupted. On a 31-case synthetic labeled evaluation corpus (`benchmarks/redaction_eval.json`), micro-averaged Precision/Recall/F1 was **0.9643** (`TP=27`, `FP=1`, `FN=1`). This measures supported pattern-based detection only — not real-world PII coverage.
+Rules run in order `JWT → API key → email → IPv4 → phone` using explicit ASCII-alphanumeric boundary checks (so underscore-prefixed tokens like `aws_AKIA...`, `host_192.168.10.42`, and `tel_415-555-0199` are redacted). On the 44-case synthetic regression corpus (`benchmarks/redaction_eval.json`), micro-averaged Precision was **1.0000**, Recall **0.9767**, F1 **0.9882** (`TP=42`, `FP=0`, `FN=1` — unformatted domestic 10-digit phone numbers intentionally out-of-scope). This measures supported pattern-based detection only — not real-world PII coverage.
 
 ---
 
@@ -181,28 +181,31 @@ pytest
 
 - **Determinism:** Given identical input and parameters, chunk boundaries, redaction counts, and output ordering are deterministic across Rayon worker counts (verified via identical SHA-256 hashes at `RAYON_NUM_THREADS=1, 4, 8, 20`).
 - **Atomic writes:** Failures mid-stream delete the sibling temporary file and leave any pre-existing `output_path` untouched.
-- **Memory model:** Streaming allocates per micro-batch bounded by `batch_size` and `max_batch_bytes` (default `8 MiB`), shrinking reusable buffers after oversized records. A single record larger than `max_batch_bytes` is processed alone and requires memory proportional to that single record.
+- **Memory model:** Streaming enforces `batch_size`, `max_batch_bytes` (default `8 MiB`), and `max_line_bytes` (default `64 MiB`), shrinks reusable buffers after oversized records, and streams oversized or high-amplification single lines directly to `BufWriter`. Duplicate JSON keys follow `serde_json` / Python `json.loads` semantics (last occurrence wins).
+- **Atomic writes & permissions:** Failures mid-stream automatically delete the sibling `NamedTempFile` (`O_EXCL`, mode `0600` on Unix) and leave any pre-existing `output_path` untouched. Symlink targets are replaced rather than followed.
 
 ---
 
 ## 10. Known Limitations
 
-- **Not a compliance/privacy guarantee:** Pattern-based detection catches supported structured tokens only. It does **not** detect names, postal addresses, SSNs, credit cards, IPv6, arbitrary secret formats, or unformatted 10-digit phone numbers. Do not rely on `rschunk` alone for GDPR/HIPAA compliance.
-- **No lookaround regexes:** Rust's linear-time `regex` engine forbids lookaround, so 5-octet strings like `1.2.3.4.5` partially match `1.2.3.4`.
+- **Not a compliance/privacy guarantee:** Pattern-based detection catches supported structured tokens only. It does **not** detect names, postal addresses, SSNs, credit cards, IPv6, arbitrary secret formats, non-Latin-domain emails, or unformatted domestic 10-digit phone numbers (without `+`). Do not rely on `rschunk` alone for GDPR/HIPAA compliance.
+- **`id_field` is unredacted:** Only `text_field` is passed through the redactor; `id_field` metadata is preserved verbatim.
+- **Word-mode separator edge case:** `mode="words"` uses Rust `str::split_whitespace()`, which differs from Python `str.split()` on ASCII control characters `\x1c`–`\x1f`.
 - **Scalar-value char chunking:** `mode="chars"` counts Unicode scalar values (matching Python `len(str)` and slicing), not extended grapheme clusters (UAX #29).
-- **Local UTF-8 JSONL only:** No built-in gzip/zstd streaming, Arrow/Parquet, or remote object-store readers in v0.1.0.
+- **Crash durability:** Default `fsync=False` flushes to OS page cache only before atomic rename; pass `fsync=True` when power-loss durability is required.
+- **Local UTF-8 JSONL only:** No built-in gzip/zstd streaming, Arrow/Parquet, or remote object-store readers.
 - **Not strictly zero-copy end-to-end:** Clean docs avoid redaction allocations and unescaped JSON strings borrow from the batch arena, but file reads, escaped JSON strings, redacted outputs, and serialization buffers still allocate.
 
 ---
 
 ## 11. Supported Platforms
 
-| Platform | Python Versions | Status (`v0.1.0`) |
+| Platform | Python Versions | Status |
 | --- | --- | --- |
-| Linux `x86_64` | 3.10, 3.12, 3.13 | Verified in CI (plus `sdist` & `twine check`) |
-| Windows `x64` | 3.10, 3.12, 3.13 | Verified in CI |
-| macOS `arm64` | 3.10, 3.12 | Verified in CI (`3.12` in CI #3, `3.10` in CI #4) |
-| Linux `aarch64` / macOS `x86_64` | — | Release workflow configured (built on tags) |
+| Linux `x86_64` | 3.10–3.13 | Published on PyPI (`v0.1.0`); latest `main` verified locally on `3.12` |
+| Linux `aarch64` | 3.10–3.13 | Published on PyPI (`v0.1.0`) |
+| Windows `x64` | 3.10–3.13 | Published on PyPI (`v0.1.0`) |
+| macOS `x86_64` & `arm64` | 3.12 | Published on PyPI (`v0.1.0`) |
 
 ---
 
