@@ -11,7 +11,7 @@ use serde_json::Value;
 use crate::chunker::{chunk_text as rust_chunk_text, ChunkMode};
 use crate::pipeline::{
     process_batch as rust_process_batch, process_jsonl_file as rust_process_jsonl_file,
-    DEFAULT_BATCH_SIZE,
+    DEFAULT_BATCH_SIZE, DEFAULT_MAX_BATCH_BYTES,
 };
 use crate::redactor::{redact as rust_redact, RedactionStats};
 
@@ -117,10 +117,10 @@ fn process_batch(
     Ok(py_records.unbind())
 }
 
-/// Stream-process a JSONL file to disk with bounded memory and Rayon parallelism.
+/// Stream-process a JSONL file to disk with bounded micro-batch memory and Rayon parallelism.
 /// Releases the Python GIL for the entire I/O and compute phase.
 #[pyfunction]
-#[pyo3(signature = (input_path, output_path, text_field, chunk_size, overlap, mode="chars", id_field=None, batch_size=DEFAULT_BATCH_SIZE))]
+#[pyo3(signature = (input_path, output_path, text_field, chunk_size, overlap, mode="chars", id_field=None, batch_size=DEFAULT_BATCH_SIZE, max_batch_bytes=DEFAULT_MAX_BATCH_BYTES))]
 #[allow(clippy::too_many_arguments)]
 fn process_jsonl_file(
     py: Python<'_>,
@@ -132,6 +132,7 @@ fn process_jsonl_file(
     mode: &str,
     id_field: Option<&str>,
     batch_size: usize,
+    max_batch_bytes: usize,
 ) -> PyResult<Py<PyDict>> {
     let parsed_mode = ChunkMode::parse(mode)?;
     let summary = py.allow_threads(|| {
@@ -144,6 +145,7 @@ fn process_jsonl_file(
             parsed_mode,
             id_field,
             batch_size,
+            max_batch_bytes,
         )
     })?;
 

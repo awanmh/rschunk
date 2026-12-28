@@ -36,6 +36,7 @@ dataset = [
 ]
 benchmark = [
     "datasets>=2.20",
+    "orjson>=3.10",
     "psutil>=5.9",
     "matplotlib>=3.8",
 ]

@@ -49,4 +49,5 @@ def process_jsonl_file(
     mode: ChunkMode = "chars",
     id_field: str | None = None,
     batch_size: int = 4096,
+    max_batch_bytes: int = 8_388_608,
 ) -> FileProcessSummary: ...

@@ -5,90 +5,27 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-**`rschunk`** is a high-performance **Pre-LLM Privacy Sanitizer & Deterministic Text Chunking Engine** written in **Rust** and exposed to **Python** via **PyO3** and **maturin**.
+> High-performance, privacy-aware text preprocessing engine for Python and AI pipelines.
 
-It offloads streaming JSONL parsing, PII/secret redaction, and overlapping text chunking from GIL-bound Python to multi-threaded Rust (`rayon`) with bounded memory usage — while preserving a clean, typed, idiomatic Python API.
-
----
-
-## Why `rschunk`?
-
-In production AI/RAG ingestion pipelines, preprocessing millions of documents in pure Python hits three walls immediately:
-
-1. **GIL Contention & Regex Overhead:** Standard-library `re` executes serially under the GIL and relies on backtracking, risking tail-latency spikes on pathological inputs.
-2. **Multiprocessing Overhead:** `ProcessPoolExecutor` avoids the GIL but pays heavy IPC serialization (`pickle`), duplicated memory footprints, and worker startup cost.
-3. **Unbounded RAM on Large Corpora:** Loading entire JSONL dumps into memory before chunking causes OOM failures as datasets scale.
-
-`rschunk` eliminates all three:
-
-- **Zero-GIL Parallel Execution:** PyO3 entry points immediately release the Python GIL (`py.allow_threads(...)`), enabling true multi-core parallelism via `rayon`.
-- **Single-Pass Pre-Filtered Linear-Time Redaction:** Pre-compiled `LazyLock<RegexSet>` screens each document once; clean documents (~85% in typical corpora) return `Cow::Borrowed` with **zero heap allocations**. All regexes use Rust's NFA/DFA engine (immune to ReDoS).
-- **Zero-DOM Streaming JSONL Engine:** Custom `serde::de::DeserializeSeed` with zero-copy `Cow` borrowing extracts only the target text/ID fields (skipping unrelated metadata via `IgnoredAny`) into a reused contiguous micro-batch arena (`batch_size=4096`), preserving strict document order and flat RAM usage regardless of file size.
-- **Deterministic Parity:** Byte-for-byte identical redaction output and chunk boundaries across character (`chars`, Unicode scalar-safe) and word (`words`) modes.
+**`rschunk`** (`v0.1.0`) offloads streaming JSONL parsing, pattern-based sensitive-data redaction, and deterministic overlapping text chunking from GIL-bound Python to multi-threaded **Rust** (`PyO3` + `Rayon`), keeping a clean, zero-dependency, typed Python API.
 
 ---
 
-## Architecture
+## 1. Problem Statement
 
-```mermaid
-flowchart LR
-    A["Python Caller<br/>(list[str] or JSONL path)"] --> B["PyO3 Boundary<br/>(rschunk._rschunk)"]
-    B --> C["GIL Release<br/>py.allow_threads(...)"]
-    C --> D["Streaming Reader<br/>(1 MiB BufReader, bounded micro-batches)"]
-    D --> E["Rayon Thread Pool<br/>(parallel work-stealing workers)"]
-    E --> F["Zero-DOM serde Parser<br/>(extract text/id only)"]
-    F --> G["PII/Secret Redactor<br/>(LazyLock RegexSet + Cow fast path)"]
-    G --> H["Deterministic Chunker<br/>(chars or words + overlap)"]
-    H --> I["Ordered Output<br/>(list[dict] or 1 MiB BufWriter JSONL)"]
-    I --> J["Python Result<br/>(records + redaction stats)"]
-```
+Preprocessing large JSONL corpora before LLM/RAG ingestion in pure Python encounters three practical bottlenecks:
+
+1. **GIL-bound regex scanning:** Standard-library `re` executes serially under the GIL and uses backtracking, creating CPU bottlenecks and potential tail-latency spikes.
+2. **Multiprocessing memory & IPC overhead:** `ProcessPoolExecutor` bypasses the GIL at the cost of worker startup, copy-on-write page divergence, and inter-process serialization.
+3. **Unbounded batching:** Loading entire corpora or unconstrained document batches into memory risks OOM failures as file sizes grow.
+
+`rschunk` addresses these with linear-time Rust regexes (`LazyLock<RegexSet>`), `py.allow_threads(...)` GIL release, Rayon work-stealing parallelism, and streaming micro-batches bounded by both document count and raw input bytes.
 
 ---
 
-## Supported Redaction Categories
+## 2. Installation
 
-| Category | Examples | Replacement Placeholder |
-| --- | --- | --- |
-| **JWT Tokens** | `header.payload.signature` (`eyJ...`) | `[REDACTED_JWT]` |
-| **API Keys** | `sk-...`, `sk-proj-...`, `ghp_...`, `github_pat_...`, AWS `AKIA...` / `ASIA...` | `[REDACTED_API_KEY]` |
-| **Email Addresses** | `alice.smith+ops@sub.example.co.uk` | `[REDACTED_EMAIL]` |
-| **IPv4 Addresses** | Valid octets `0–255` (rejects `999.999.1.1` & `v1.2.3.4`) | `[REDACTED_IP]` |
-| **Phone Numbers** | `+1-415-555-0199`, `(212) 555-0147`, `650.555.0123`, `+44 20 7946 0958` | `[REDACTED_PHONE]` |
-
-Rules are ordered from most specific (JWT, API keys) to least specific (phone numbers) so structured tokens are never partially corrupted.
-
----
-
-## Benchmarks
-
-> **Corpus:** 120,000 real public articles from [`fancyzhx/ag_news`](https://huggingface.co/datasets/fancyzhx/ag_news) (`train` split, `34.04 MB` JSONL, avg `257.1` chars/doc) with deterministic synthetic PII/secrets injected into ~15% of documents (`seed=42`).
->
-> **Hardware & Runtime:** `13th Gen Intel(R) Core(TM) i7-13700H` (20 logical cores), Python `3.12.3`, Linux (WSL2 ext4), `chunk_size=160` chars, `overlap=32` chars (`261,711` output chunks, `70.84 MB` written, `51,618` total redactions).
->
-> **Methodology:** Every engine runs inside its own isolated Python subprocess with `psutil` sampling full process-tree memory (PSS on Linux to avoid double-counting copy-on-write forked pages; RSS is also recorded in `benchmarks/results.json`). Exact output parity is verified on a 2,000-document subset (`4,528` chunks), and full-corpus document counts, chunk counts, output byte counts, and per-category redaction totals are asserted identical across all three engines.
-
-| Implementation | Wall Time (s) ↓ | Throughput (docs/s) ↑ | Throughput (MB/s) ↑ | Peak PSS (MB) ↓ | Peak RSS (MB) ↓ | Speedup vs 1T Python |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Pure Python (Single-threaded, `json` + `re`) | `5.030s` | `23,856.5` | `6.77` | `65.1 MB` | `77.7 MB` | `1.00×` |
-| Pure Python (Multiprocessing, 20 workers) | `1.363s` | `88,070.1` | `24.98` | `221.9 MB` | `1,168.4 MB` | `3.69×` |
-| **rschunk (Rust + PyO3 + Rayon, `--release`)** | **`0.251s`** | **`478,221.6`** | **`135.66`** | **`77.3 MB`** | **`89.5 MB`** | **`20.05×`** |
-
-**Key Takeaways:**
-- **`20.05×` faster** than single-threaded Pure Python (`5.03s → 0.25s`, including cold `LazyLock` regex compilation and Rayon pool startup).
-- **`5.43×` faster** than 20-worker forked `ProcessPoolExecutor` Python (`1.36s → 0.25s`), while consuming **`2.87×` less PSS** (**`13.05×` less RSS**).
-- **100% parity verified:** `15,145` emails, `15,151` IPv4 addresses, `6,100` API keys, `6,076` JWTs, and `9,146` phone numbers redacted identically (`70,843,784` output bytes across all three engines).
-
-Full raw metrics live in [`benchmarks/results.json`](benchmarks/results.json).
-
-![rschunk Benchmark Comparison](benchmarks/benchmark_chart.png)
-
----
-
-## Quickstart
-
-### 1. Build & Install from Source
-
-Requires Rust `1.80+`, Python `3.10+`, and `maturin`.
+Local source build (requires Rust `1.80+`, Python `3.10+`, and `maturin`):
 
 ```bash
 git clone https://github.com/awanmh/rschunk.git
@@ -97,16 +34,27 @@ cd rschunk
 python -m venv .venv
 source .venv/bin/activate  # On Windows: .venv\Scripts\activate
 
-pip install -e ".[dev,benchmark]"
-maturin develop --release
+pip install "maturin>=1.7,<2.0"
+maturin build --release --out dist
+pip install dist/*.whl
 ```
 
-### 2. Python API
+Optional extras for development, dataset download, and benchmarking:
+
+```bash
+pip install -e ".[dev,benchmark]"
+```
+
+*(PyPI publication has not been executed yet; see [docs/RELEASE_READINESS.md](docs/RELEASE_READINESS.md).)*
+
+---
+
+## 3. Minimal Example
 
 ```python
 import rschunk
 
-# Single-string redaction
+# 1. Single-string redaction
 clean, stats = rschunk.redact_text(
     "Contact ops@example.com from 192.168.10.42 (tel +1-415-555-0199)."
 )
@@ -115,15 +63,10 @@ print(clean)
 print(stats)
 # {'email': 1, 'ipv4': 1, 'api_key': 0, 'jwt': 0, 'phone': 1, 'total': 3}
 
-# In-memory parallel batch processing (GIL released)
-chunks = rschunk.process_batch(
-    texts=["Document one...", "Document two..."],
-    chunk_size=512,
-    overlap=64,
-    mode="chars",  # or "words"
-)
+# 2. Deterministic overlapping chunking
+chunks = rschunk.chunk_text(clean, chunk_size=40, overlap=8, mode="chars")
 
-# Streaming file-to-file JSONL processing (bounded RAM, GIL released)
+# 3. Streaming JSONL file-to-file processing (recommended for large corpora)
 summary = rschunk.process_jsonl_file(
     input_path="data/real_corpus.jsonl",
     output_path="data/sanitized_chunks.jsonl",
@@ -131,67 +74,153 @@ summary = rschunk.process_jsonl_file(
     chunk_size=160,
     overlap=32,
     mode="chars",
-    id_field="id",       # optional: preserve document ID field
-    batch_size=4096,     # optional: tune micro-batch size
+    id_field="id",
+    batch_size=4096,
+    max_batch_bytes=8_388_608,
 )
 print(summary)
 ```
 
-### 3. Reproduce Dataset & Benchmarks
+---
 
-```bash
-# 1. Download real AG News corpus (120,000 docs) & inject deterministic synthetic PII (~15%)
-python scripts/prepare_dataset.py --output data/real_corpus.jsonl --num-docs 120000 --pii-rate 0.15 --seed 42
+## 4. Public API
 
-# 2. Verify parity and run all 3 isolated benchmarks (generates results.json + benchmark_chart.png)
-python benchmarks/run_benchmark.py --input data/real_corpus.jsonl --chunk-size 160 --overlap 32
+All functions release the Python GIL during Rust execution (`py.allow_threads`). Type annotations live in [python/rschunk/__init__.py](python/rschunk/__init__.py) and [python/rschunk/_rschunk.pyi](python/rschunk/_rschunk.pyi) (PEP 561 `py.typed` included).
+
+- **`redact_text(text: str) -> tuple[str, RedactionStats]`**
+  Returns `(sanitized_text, stats)` where `stats` contains `email`, `ipv4`, `api_key`, `jwt`, `phone`, and `total`.
+- **`chunk_text(text: str, chunk_size: int, overlap: int, mode: Literal["chars", "words"] = "chars") -> list[str]`**
+  Deterministically splits non-blank text into sliding windows (`0 <= overlap < chunk_size`). Empty/whitespace-only inputs yield `[]`.
+- **`process_batch(texts: list[str], chunk_size: int, overlap: int, mode: Literal["chars", "words"] = "chars") -> list[ChunkRecord]`**
+  Processes an in-memory batch in parallel via Rayon. Note: Python `list[str] -> Vec<String>` and `Vec<ChunkRecord> -> list[dict]` conversions occur under the GIL, making `process_jsonl_file` significantly faster for large corpora.
+- **`process_jsonl_file(input_path, output_path, text_field, chunk_size, overlap, mode="chars", id_field=None, batch_size=4096, max_batch_bytes=8_388_608) -> FileProcessSummary`**
+  Streams JSONL input to a sibling temporary file and atomically renames it to `output_path` on success (direct write for non-regular targets such as `/dev/null`). Rejects identical input/output paths (including symlinks and Unix hardlinks) with `ValueError`. Returns `documents_processed`, `chunks_written`, `bytes_read`, `bytes_written`, `redaction_stats`, and `elapsed_seconds`.
+  - Set `RAYON_NUM_THREADS` before the first parallel call to tune worker count (e.g., `RAYON_NUM_THREADS=8` peaked fastest on the 20-thread hybrid CPU tested below).
+
+---
+
+## 5. Architecture
+
+```mermaid
+flowchart LR
+    A["Python Caller<br/>(list[str] or JSONL path)"] --> B["PyO3 Boundary<br/>(rschunk._rschunk)"]
+    B --> C["GIL Release<br/>py.allow_threads(...)"]
+    C --> D["1 MiB BufReader<br/>(batch_size / max_batch_bytes arena)"]
+    D --> E["Rayon Thread Pool<br/>(parallel work-stealing)"]
+    E --> F["Zero-DOM Serde Extractor<br/>(Cow borrow + IgnoredAny)"]
+    F --> G["LazyLock RegexSet Redactor<br/>(Cow::Borrowed fast path)"]
+    G --> H["Deterministic Chunker<br/>(chars or words + overlap)"]
+    H --> I["Ordered Write<br/>(atomic temp file + 1 MiB BufWriter)"]
+    I --> J["Python Result<br/>(records or summary stats)"]
 ```
 
-### 4. Run Tests & Checks
+---
+
+## 6. Supported Redaction Categories
+
+| Category | Examples | Placeholder |
+| --- | --- | --- |
+| **JWT Tokens** | `header.payload.signature` (`eyJ...`) | `[REDACTED_JWT]` |
+| **API Keys** | `sk-...`, `sk-proj-...`, `ghp_...`, `github_pat_...`, AWS `AKIA...` / `ASIA...` | `[REDACTED_API_KEY]` |
+| **Email Addresses** | `alice.smith+ops@sub.example.co.uk` | `[REDACTED_EMAIL]` |
+| **IPv4 Addresses** | Valid octets `0–255` (skips `999.999.1.1`, `v1.2.3.4`) | `[REDACTED_IP]` |
+| **Phone Numbers** | `+1-415-555-0199`, `(212) 555-0147`, `650.555.0123`, `+44 20 7946 0958` | `[REDACTED_PHONE]` |
+
+Rules run in order `JWT → API key → email → IPv4 → phone` so structured tokens are not partially corrupted. On a 31-case synthetic labeled evaluation corpus (`benchmarks/redaction_eval.json`), micro-averaged Precision/Recall/F1 was **0.9643** (`TP=27`, `FP=1`, `FN=1`). This measures supported pattern-based detection only — not real-world PII coverage.
+
+---
+
+## 7. Benchmark Results (Verified)
+
+**Hardware & Runtime:** `13th Gen Intel(R) Core(TM) i7-13700H` (20 logical cores), Python `3.12.3`, Rust `1.101.0` (`--release`, thin LTO), Linux WSL2.
+**Small corpus:** 120,000 **unique** articles from [`fancyzhx/ag_news`](https://huggingface.co/datasets/fancyzhx/ag_news) (`34.04 MB`, 15.16% deterministic synthetic PII/secrets, `seed=42`, ext4, median of 10 warm runs).
+
+| Engine | Median (s) | Min–Max (s) | Docs/s | MB/s | Peak PSS (MB) | Peak RSS (MB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Python 1T (stdlib `json` + `re`) | `7.947s` | `7.346–9.288` | `15,099.2` | `4.28` | `69.0` | `81.2` |
+| Python MP (stdlib, 20w) | `1.540s` | `1.393–1.777` | `77,944.1` | `22.11` | `307.3` | `2,046.2` |
+| Python 1T (`orjson` + literal guards) | `2.653s` | `2.536–3.038` | `45,224.8` | `12.83` | `67.5` | `80.5` |
+| Python MP (`orjson`, 20w) | `0.855s` | `0.775–1.163` | `140,270.5` | `39.79` | `438.7` | `2,455.0` |
+| `rschunk` (Rust, 1T) | `0.461s` | `0.449–0.478` | `260,172.2` | `73.81` | `67.8` | `80.7` |
+| **`rschunk` (Rust + Rayon, 20w)** | **`0.321s`** | **`0.290–0.642`** | **`373,635.9`** | **`105.99`** | **`91.1`** | **`102.7`** |
+
+Highlights from the full suite (see [docs/FINAL_BENCHMARK_REPORT.md](docs/FINAL_BENCHMARK_REPORT.md) and [docs/BENCHMARK_METHODOLOGY.md](docs/BENCHMARK_METHODOLOGY.md)):
+- **Small (34 MB, ext4):** `rschunk` 20w is **24.75×** faster than stdlib 1T and **2.66×** faster than optimized 20-worker `orjson` Python MP at **79.2% lower PSS**. All 6 engines produced byte-for-byte identical SHA-256 outputs.
+- **CPU scaling (340 MB replicated, ext4):** Peak throughput occurred at **`RAYON_NUM_THREADS=8`** (`2.449s`, **`490,061 docs/s`**, `139.0 MB/s`, `78.6 MB` PSS), outperforming both 16 threads (`6.293s`) and 20 threads (`3.533s`).
+- **Layer breakdown (34 MB):** Pure-Rust compute-only `39.7 ms` (`3.02M docs/s`); Rust in-memory batch `72.4 ms`; Python `process_batch` `638.8 ms` (`88.7%` FFI object conversion); warm streaming `296.6 ms` (`404.6k docs/s`).
+- **Large (1.02 GB replicated, WSL2 9p NTFS):** I/O-bound at `~21–25 MB/s` across all engines (`orjson` MP `41.52s` / `406.6 MB` PSS vs `rschunk` 20w `48.44s` / `104.1 MB` PSS).
+- **Stress (5.00 GB replicated, 17.64M docs, WSL2 9p NTFS):** Completed in `228.27s` with peak **100.8 MB PSS** (`111.0 MB` RSS).
+
+![End-to-End 6-Engine Benchmark](benchmarks/benchmark_chart.png)
+
+![Memory Scaling & 5 GB Live Timeline](benchmarks/memory_scaling.png)
+
+---
+
+## 8. Reproduce Benchmarks & Tests
 
 ```bash
+# Dataset (120,000 real AG News docs + 15% deterministic synthetic PII)
+python scripts/prepare_dataset.py --output data/real_corpus.jsonl --num-docs 120000 --pii-rate 0.15 --seed 42
+
+# Labeled synthetic redaction evaluation
+python benchmarks/eval_redaction.py
+
+# Multi-size benchmark suite (pass --scratch-large on a fast drive with >=20 GB free)
+python benchmarks/run_benchmark.py --input data/real_corpus.jsonl --scratch-large /path/to/scratch
+
+# Rust & Python verification
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo test --release
 pytest
 ```
 
 ---
 
-## Project Structure
+## 9. Correctness, Determinism & Memory Behavior
 
-```text
-rschunk/
-├── .github/workflows/ci.yml   # fmt, clippy, cargo test, maturin release build, pytest
-├── Cargo.toml                 # Rust crate config (pyo3, rayon, regex, serde, thiserror)
-├── pyproject.toml             # Maturin build backend & Python package metadata
-├── src/
-│   ├── lib.rs                 # PyO3 module bindings & GIL release
-│   ├── redactor.rs            # LazyLock<RegexSet> PII/secret engine & unit tests
-│   ├── chunker.rs             # Deterministic char/word chunker & unit tests
-│   ├── pipeline.rs            # Rayon batch & streaming JSONL processor & tests
-│   └── error.rs               # Error enum mapped cleanly to Python exceptions
-├── python/rschunk/
-│   ├── __init__.py            # Public Python API & TypedDict schemas
-│   ├── _rschunk.pyi           # Type stubs for the compiled extension
-│   └── py.typed               # PEP 561 marker
-├── scripts/
-│   └── prepare_dataset.py     # Real Hugging Face corpus builder + PII injector
-├── benchmarks/
-│   ├── baseline.py            # Pure Python (1T & multiprocessing) reference baselines
-│   ├── run_benchmark.py       # Isolated subprocess harness, parity check, chart generator
-│   ├── results.json           # Generated benchmark results
-│   └── benchmark_chart.png    # Generated dark-theme comparison chart
-└── tests/
-    ├── test_redaction.py
-    ├── test_chunking.py
-    ├── test_pipeline.py
-    ├── test_gil_release.py
-    └── test_parity.py
-```
+- **Determinism:** Given identical input and parameters, chunk boundaries, redaction counts, and output ordering are deterministic across Rayon worker counts (verified via identical SHA-256 hashes at `RAYON_NUM_THREADS=1, 4, 8, 20`).
+- **Atomic writes:** Failures mid-stream delete the sibling temporary file and leave any pre-existing `output_path` untouched.
+- **Memory model:** Streaming allocates per micro-batch bounded by `batch_size` and `max_batch_bytes` (default `8 MiB`), shrinking reusable buffers after oversized records. A single record larger than `max_batch_bytes` is processed alone and requires memory proportional to that single record.
 
 ---
 
-## License
+## 10. Known Limitations
 
-MIT — see [LICENSE](LICENSE).
+- **Not a compliance/privacy guarantee:** Pattern-based detection catches supported structured tokens only. It does **not** detect names, postal addresses, SSNs, credit cards, IPv6, arbitrary secret formats, or unformatted 10-digit phone numbers. Do not rely on `rschunk` alone for GDPR/HIPAA compliance.
+- **No lookaround regexes:** Rust's linear-time `regex` engine forbids lookaround, so 5-octet strings like `1.2.3.4.5` partially match `1.2.3.4`.
+- **Scalar-value char chunking:** `mode="chars"` counts Unicode scalar values (matching Python `len(str)` and slicing), not extended grapheme clusters (UAX #29).
+- **Local UTF-8 JSONL only:** No built-in gzip/zstd streaming, Arrow/Parquet, or remote object-store readers in v0.1.0.
+- **Not strictly zero-copy end-to-end:** Clean docs avoid redaction allocations and unescaped JSON strings borrow from the batch arena, but file reads, escaped JSON strings, redacted outputs, and serialization buffers still allocate.
+
+---
+
+## 11. Supported Platforms
+
+| Platform | Status for v0.1.0 |
+| --- | --- |
+| Linux `x86_64` (CPython 3.12, WSL2 Ubuntu 24.04) | **Verified locally** (build, wheel, `sdist`, `twine check`, `pytest`) |
+| Windows `x64` / macOS `x86_64` & `arm64` / Linux `aarch64` | CI/release workflows configured; **not yet verified on remote runners** |
+
+---
+
+## 12. Engineering Documentation
+
+- [docs/FINAL_TECHNICAL_AUDIT.md](docs/FINAL_TECHNICAL_AUDIT.md) — Independent audit findings (P0/P1/P2) and fixes
+- [docs/BENCHMARK_METHODOLOGY.md](docs/BENCHMARK_METHODOLOGY.md) — Measurement controls, baselines, and caveats
+- [docs/FINAL_BENCHMARK_REPORT.md](docs/FINAL_BENCHMARK_REPORT.md) — Full benchmark tables, CPU sweep, layer breakdown, and redaction metrics
+- [docs/ENGINEERING_DECISIONS.md](docs/ENGINEERING_DECISIONS.md) — Architecture rationale and trade-offs
+- [docs/INTERVIEW_GUIDE.md](docs/INTERVIEW_GUIDE.md) — 24 project-specific engineering interview Q&As
+- [docs/PORTFOLIO_PUBLICATION.md](docs/PORTFOLIO_PUBLICATION.md) — LinkedIn posts and CV bullets
+- [docs/RELEASE_READINESS.md](docs/RELEASE_READINESS.md) — Packaging status and PyPI Trusted Publishing steps
+- [CHANGELOG.md](CHANGELOG.md) — Release history
+
+---
+
+## 13. Contributing & License
+
+Contributions addressing verified bugs, documentation accuracy, or CI/platform fixes are welcome via pull request. Please run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and `pytest` before submitting.
+
+Licensed under the [MIT License](LICENSE).

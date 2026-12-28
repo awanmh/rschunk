@@ -47,7 +47,7 @@ pub fn for_each_char_chunk<'a>(
         let len = text.len();
         let mut start = 0;
         while start < len {
-            let end = (start + chunk_size).min(len);
+            let end = start.saturating_add(chunk_size).min(len);
             on_chunk(&text[start..end]);
             if end == len {
                 break;
@@ -60,7 +60,7 @@ pub fn for_each_char_chunk<'a>(
         boundaries.push(text.len());
         let mut start = 0;
         while start < char_len {
-            let end = (start + chunk_size).min(char_len);
+            let end = start.saturating_add(chunk_size).min(char_len);
             on_chunk(&text[boundaries[start]..boundaries[end]]);
             if end == char_len {
                 break;
@@ -107,7 +107,7 @@ pub fn chunk_text(
             let mut chunks = Vec::with_capacity(len.div_ceil(step));
             let mut start = 0;
             while start < len {
-                let end = (start + chunk_size).min(len);
+                let end = start.saturating_add(chunk_size).min(len);
                 chunks.push(words[start..end].join(" "));
                 if end == len {
                     break;
@@ -176,5 +176,23 @@ mod tests {
         let text = "one   two\tthree\nfour five six";
         let chunks = chunk_text(text, 3, 1, ChunkMode::Words).unwrap();
         assert_eq!(chunks, vec!["one two three", "three four five", "five six"]);
+    }
+
+    #[test]
+    fn extreme_chunk_size_does_not_overflow() {
+        let ascii = "hello world";
+        let unicode = "café 日本語 🚀";
+        assert_eq!(
+            chunk_text(ascii, usize::MAX, 0, ChunkMode::Chars).unwrap(),
+            vec![ascii]
+        );
+        assert_eq!(
+            chunk_text(unicode, usize::MAX, 1, ChunkMode::Chars).unwrap(),
+            vec![unicode]
+        );
+        assert_eq!(
+            chunk_text("one two three", usize::MAX, 1, ChunkMode::Words).unwrap(),
+            vec!["one two three"]
+        );
     }
 }

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal, TypedDict
+from typing import Any, Literal, TypedDict
 
 from rschunk._rschunk import (
     __version__,
@@ -29,7 +29,7 @@ class RedactionStats(TypedDict):
 class ChunkRecord(TypedDict):
     """Sanitized chunk record produced by :func:`process_batch` or JSONL output."""
 
-    doc_id: int | str
+    doc_id: Any
     chunk_index: int
     total_chunks: int
     text: str

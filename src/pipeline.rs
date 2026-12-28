@@ -1,7 +1,9 @@
 use std::borrow::Cow;
 use std::fmt;
-use std::fs::File;
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -13,12 +15,125 @@ use crate::chunker::{chunk_text, for_each_char_chunk, validate_chunk_params, Chu
 use crate::error::RschunkError;
 use crate::redactor::{redact, RedactionStats};
 
-/// Default micro-batch size for streaming JSONL processing.
-/// Bounds peak RAM while keeping all Rayon worker threads saturated.
+/// Default document-count limit per micro-batch for streaming JSONL processing.
+/// Bounds peak RAM while keeping Rayon worker threads saturated.
 pub const DEFAULT_BATCH_SIZE: usize = 4096;
+
+/// Default byte-size budget (8 MiB) per micro-batch for streaming JSONL processing.
+/// Prevents unbounded memory growth when documents are unusually large.
+/// A single document exceeding this budget is processed alone as a one-item batch.
+pub const DEFAULT_MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
 /// Buffer capacity for streaming file reader and writer (1 MiB).
 const IO_BUFFER_BYTES: usize = 1024 * 1024;
+
+/// Retained capacity cap for reusable single-line buffer after an oversized record.
+const LINE_BUF_RETAIN_BYTES: usize = 64 * 1024;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Removes a temporary sibling output file if processing fails before commit.
+struct TempOutputGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempOutputGuard {
+    fn commit(mut self, target: &Path) -> Result<(), RschunkError> {
+        let temp_path = self.path.take().expect("temp output path must exist");
+        if let Err(source) = fs::rename(&temp_path, target) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(RschunkError::Io {
+                path: target.display().to_string(),
+                source,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TempOutputGuard {
+    fn drop(&mut self) {
+        if let Some(ref temp_path) = self.path {
+            let _ = fs::remove_file(temp_path);
+        }
+    }
+}
+
+fn paths_refer_to_same_file(input_path: &Path, output_path: &Path) -> bool {
+    if input_path == output_path {
+        return true;
+    }
+    if let (Ok(in_canon), Ok(out_canon)) =
+        (fs::canonicalize(input_path), fs::canonicalize(output_path))
+    {
+        if in_canon == out_canon {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(in_meta), Ok(out_meta)) = (fs::metadata(input_path), fs::metadata(output_path)) {
+            if in_meta.dev() == out_meta.dev() && in_meta.ino() == out_meta.ino() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn open_output_target(output_path: &Path) -> Result<(File, Option<TempOutputGuard>), RschunkError> {
+    // Allow writing directly to non-regular special files (e.g. /dev/null, FIFOs).
+    if let Ok(meta) = fs::metadata(output_path) {
+        if !meta.file_type().is_file() {
+            let file = File::create(output_path).map_err(|source| RschunkError::Io {
+                path: output_path.display().to_string(),
+                source,
+            })?;
+            return Ok((file, None));
+        }
+    }
+
+    let parent = match output_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let pid = std::process::id();
+
+    for _ in 0..64 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_path = parent.join(format!(".rschunk.{pid}.{seq}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(file) => {
+                return Ok((
+                    file,
+                    Some(TempOutputGuard {
+                        path: Some(temp_path),
+                    }),
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(source) => {
+                return Err(RschunkError::Io {
+                    path: output_path.display().to_string(),
+                    source,
+                });
+            }
+        }
+    }
+
+    Err(RschunkError::Io {
+        path: output_path.display().to_string(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temporary output file",
+        ),
+    })
+}
 
 /// A single sanitized chunk record with document metadata.
 #[derive(Debug, Clone, Serialize)]
@@ -383,6 +498,12 @@ fn process_one_line(
 
 /// Stream a JSONL file to disk while parallelizing parsing, redaction, chunking,
 /// and output serialization across Rayon worker threads in bounded micro-batches.
+///
+/// Batches flush when either `batch_size` documents or `max_batch_bytes` of raw
+/// input bytes is reached. A single document larger than `max_batch_bytes` is
+/// processed alone as a one-item batch. Output is written to a sibling temporary
+/// file and atomically renamed into place on success so failures never leave
+/// partial output at `output_path`.
 #[allow(clippy::too_many_arguments)]
 pub fn process_jsonl_file(
     input_path: &str,
@@ -393,6 +514,7 @@ pub fn process_jsonl_file(
     mode: ChunkMode,
     id_field: Option<&str>,
     batch_size: usize,
+    max_batch_bytes: usize,
 ) -> Result<FileProcessSummary, RschunkError> {
     validate_chunk_params(chunk_size, overlap)?;
     if text_field.is_empty() {
@@ -405,24 +527,39 @@ pub fn process_jsonl_file(
             "batch_size must be greater than 0".to_owned(),
         ));
     }
+    if max_batch_bytes == 0 {
+        return Err(RschunkError::InvalidArgument(
+            "max_batch_bytes must be greater than 0".to_owned(),
+        ));
+    }
+
+    let in_path = Path::new(input_path);
+    let out_path = Path::new(output_path);
+    if paths_refer_to_same_file(in_path, out_path) {
+        return Err(RschunkError::InvalidArgument(format!(
+            "input_path and output_path must not refer to the same file: '{input_path}'"
+        )));
+    }
 
     let start = Instant::now();
 
-    let input_file = File::open(input_path).map_err(|source| RschunkError::Io {
+    let input_file = File::open(in_path).map_err(|source| RschunkError::Io {
         path: input_path.to_owned(),
         source,
     })?;
-    let output_file = File::create(output_path).map_err(|source| RschunkError::Io {
-        path: output_path.to_owned(),
-        source,
-    })?;
+    let (output_file, temp_guard) = open_output_target(out_path)?;
 
     let mut reader = BufReader::with_capacity(IO_BUFFER_BYTES, input_file);
     let mut writer = BufWriter::with_capacity(IO_BUFFER_BYTES, output_file);
 
     // Contiguous reusable arena for the current micro-batch (zero per-line mallocs).
-    let mut batch_data = String::with_capacity(batch_size.min(8192) * 256);
-    let mut batch_meta: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(batch_size);
+    let initial_arena = batch_size
+        .min(8192)
+        .saturating_mul(256)
+        .min(max_batch_bytes);
+    let mut batch_data = String::with_capacity(initial_arena);
+    let mut batch_meta: Vec<(usize, usize, usize, usize)> =
+        Vec::with_capacity(batch_size.min(8192));
     let mut line_buf = String::new();
     let mut line_number = 0usize;
     let mut doc_index = 0usize;
@@ -472,11 +609,17 @@ pub fn process_jsonl_file(
 
         batch_data.clear();
         batch_meta.clear();
+        if batch_data.capacity() > max_batch_bytes.saturating_mul(2) {
+            batch_data.shrink_to(max_batch_bytes);
+        }
         Ok(())
     };
 
     loop {
         line_buf.clear();
+        if line_buf.capacity() > max_batch_bytes {
+            line_buf.shrink_to(LINE_BUF_RETAIN_BYTES.min(max_batch_bytes));
+        }
         let n = reader
             .read_line(&mut line_buf)
             .map_err(|source| RschunkError::Io {
@@ -494,13 +637,26 @@ pub fn process_jsonl_file(
         }
 
         let trimmed = line_buf.trim_end_matches(['\r', '\n']);
+        if !batch_meta.is_empty()
+            && batch_data.len().saturating_add(trimmed.len()) > max_batch_bytes
+        {
+            flush_batch(
+                &mut batch_data,
+                &mut batch_meta,
+                &mut writer,
+                &mut chunks_written,
+                &mut bytes_written,
+                &mut total_stats,
+            )?;
+        }
+
         let s = batch_data.len();
         batch_data.push_str(trimmed);
         let e = batch_data.len();
         batch_meta.push((line_number, doc_index, s, e));
         doc_index += 1;
 
-        if batch_meta.len() >= batch_size {
+        if batch_meta.len() >= batch_size || batch_data.len() >= max_batch_bytes {
             flush_batch(
                 &mut batch_data,
                 &mut batch_meta,
@@ -525,6 +681,11 @@ pub fn process_jsonl_file(
         path: output_path.to_owned(),
         source,
     })?;
+    drop(writer);
+
+    if let Some(guard) = temp_guard {
+        guard.commit(out_path)?;
+    }
 
     Ok(FileProcessSummary {
         documents_processed: doc_index,
@@ -588,6 +749,7 @@ mod tests {
             ChunkMode::Chars,
             Some("id"),
             1,
+            DEFAULT_MAX_BATCH_BYTES,
         )
         .unwrap();
 
@@ -624,9 +786,157 @@ mod tests {
             ChunkMode::Chars,
             None,
             16,
+            DEFAULT_MAX_BATCH_BYTES,
         )
         .unwrap_err();
 
         assert!(matches!(err, RschunkError::InvalidField { line: 1, .. }));
+    }
+
+    #[test]
+    fn streaming_jsonl_rejects_same_input_and_output_path() {
+        let mut input = NamedTempFile::new().unwrap();
+        let original = r#"{"text": "keep me safe alice@example.com"}"#;
+        writeln!(input, "{original}").unwrap();
+        input.flush().unwrap();
+        let path = input.path().to_str().unwrap();
+
+        let err = process_jsonl_file(
+            path,
+            path,
+            "text",
+            50,
+            5,
+            ChunkMode::Chars,
+            None,
+            16,
+            DEFAULT_MAX_BATCH_BYTES,
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, RschunkError::InvalidArgument(_)));
+        assert_eq!(
+            std::fs::read_to_string(input.path()).unwrap().trim(),
+            original
+        );
+    }
+
+    #[test]
+    fn streaming_jsonl_preserves_target_and_cleans_temp_on_error() {
+        let mut input = NamedTempFile::new().unwrap();
+        writeln!(input, r#"{{"text": "valid first line"}}"#).unwrap();
+        writeln!(input, r#"{{broken json line"#).unwrap();
+        input.flush().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let out_path = dir.path().join("existing.jsonl");
+        std::fs::write(&out_path, "ORIGINAL_CONTENT").unwrap();
+
+        let err = process_jsonl_file(
+            input.path().to_str().unwrap(),
+            out_path.to_str().unwrap(),
+            "text",
+            50,
+            5,
+            ChunkMode::Chars,
+            None,
+            1,
+            DEFAULT_MAX_BATCH_BYTES,
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, RschunkError::JsonParse { line: 2, .. }));
+        assert_eq!(
+            std::fs::read_to_string(&out_path).unwrap(),
+            "ORIGINAL_CONTENT"
+        );
+        let leftover: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover.is_empty(), "temp file leaked: {leftover:?}");
+    }
+
+    #[test]
+    fn streaming_jsonl_handles_oversized_single_doc_with_tiny_byte_budget() {
+        let mut input = NamedTempFile::new().unwrap();
+        let long_text = "word ".repeat(200);
+        writeln!(input, r#"{{"text": "short one"}}"#).unwrap();
+        writeln!(input, r#"{{"text": "{long_text}"}}"#).unwrap();
+        writeln!(input, r#"{{"text": "tail doc"}}"#).unwrap();
+        input.flush().unwrap();
+
+        let output = NamedTempFile::new().unwrap();
+        let summary = process_jsonl_file(
+            input.path().to_str().unwrap(),
+            output.path().to_str().unwrap(),
+            "text",
+            100,
+            20,
+            ChunkMode::Chars,
+            None,
+            100,
+            64,
+        )
+        .unwrap();
+
+        assert_eq!(summary.documents_processed, 3);
+        assert!(summary.chunks_written > 10);
+    }
+
+    #[test]
+    fn streaming_jsonl_empty_file_succeeds() {
+        let input = NamedTempFile::new().unwrap();
+        let output = NamedTempFile::new().unwrap();
+        let summary = process_jsonl_file(
+            input.path().to_str().unwrap(),
+            output.path().to_str().unwrap(),
+            "text",
+            100,
+            10,
+            ChunkMode::Chars,
+            None,
+            16,
+            DEFAULT_MAX_BATCH_BYTES,
+        )
+        .unwrap();
+        assert_eq!(summary.documents_processed, 0);
+        assert_eq!(summary.chunks_written, 0);
+        assert_eq!(summary.bytes_written, 0);
+    }
+
+    #[test]
+    fn rejects_zero_batch_limits() {
+        let input = NamedTempFile::new().unwrap();
+        let output = NamedTempFile::new().unwrap();
+        assert!(matches!(
+            process_jsonl_file(
+                input.path().to_str().unwrap(),
+                output.path().to_str().unwrap(),
+                "text",
+                100,
+                10,
+                ChunkMode::Chars,
+                None,
+                0,
+                1024,
+            ),
+            Err(RschunkError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            process_jsonl_file(
+                input.path().to_str().unwrap(),
+                output.path().to_str().unwrap(),
+                "text",
+                100,
+                10,
+                ChunkMode::Chars,
+                None,
+                16,
+                0,
+            ),
+            Err(RschunkError::InvalidArgument(_))
+        ));
     }
 }

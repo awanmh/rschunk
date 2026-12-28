@@ -10,8 +10,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  rust-and-python:
-    name: Rust checks & Python tests
+  rust-checks:
+    name: Rust fmt, clippy & unit tests
     runs-on: ubuntu-latest
 
     steps:
@@ -37,17 +37,59 @@ jobs:
       - name: Lint Rust code (cargo clippy)
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Run Rust unit tests (cargo test)
+      - name: Run Rust unit tests (debug)
         run: cargo test
 
-      - name: Install Python dev dependencies
-        run: python -m pip install --upgrade pip "maturin>=1.7,<2.0" "pytest>=8.0"
+      - name: Run Rust unit tests (release)
+        run: cargo test --release
 
-      - name: Build and install release extension (maturin)
-        run: maturin develop --release
+  wheel-and-python-tests:
+    name: Wheel build & pytest (${{ matrix.os }} / py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.10", "3.12", "3.13"]
 
-      - name: Run Python test suite (pytest)
-        run: pytest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
 
-      - name: Verify stub & packaging metadata
-        run: python -c "import rschunk; print('rschunk', rschunk.__version__)"
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install build tooling
+        run: python -m pip install --upgrade pip "maturin>=1.7,<2.0"
+
+      - name: Build release wheel
+        run: maturin build --release --out dist
+
+      - name: Build source distribution and check metadata (Ubuntu py3.12)
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: |
+          python -m pip install "twine>=5.0"
+          maturin sdist --out dist
+          twine check dist/*
+
+      - name: Create clean virtual environment and install wheel
+        shell: bash
+        run: |
+          python -m venv .venv-test
+          if [ -f .venv-test/bin/python ]; then
+            PY=.venv-test/bin/python
+          else
+            PY=.venv-test/Scripts/python.exe
+          fi
+          "$PY" -m pip install --upgrade pip "pytest>=8.0"
+          "$PY" -m pip install --no-deps --force-reinstall dist/*.whl
+          "$PY" -c "import importlib.resources as r, rschunk; p = r.files('rschunk'); assert (p / 'py.typed').is_file(); assert (p / '_rschunk.pyi').is_file(); print('rschunk', rschunk.__version__)"
+          "$PY" -m pytest
