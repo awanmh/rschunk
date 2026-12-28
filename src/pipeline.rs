@@ -70,16 +70,7 @@ fn paths_refer_to_same_file(input_path: &Path, output_path: &Path) -> bool {
             return true;
         }
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(in_meta), Ok(out_meta)) = (fs::metadata(input_path), fs::metadata(output_path)) {
-            if in_meta.dev() == out_meta.dev() && in_meta.ino() == out_meta.ino() {
-                return true;
-            }
-        }
-    }
-    false
+    same_file::is_same_file(input_path, output_path).unwrap_or(false)
 }
 
 fn open_output_target(output_path: &Path) -> Result<(File, Option<TempOutputGuard>), RschunkError> {

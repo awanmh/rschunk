@@ -21,12 +21,15 @@
 >
 > So I built `rschunk` to keep the Python API clean while offloading streaming parsing, linear-time pattern redaction (`RegexSet` + `Cow`), and deterministic overlapping chunking to Rayon threads with bounded micro-batching (8 MiB / 4,096 docs).
 >
-> On 120,000 AG News documents (34 MB, 15.2% synthetic PII/secrets, ext4, 10-run medians, exact SHA-256 parity across all engines):
+> On 120,000 AG News documents (34.04 MB, 15.2% synthetic PII/secrets, ext4, 10-run medians, byte-for-byte SHA-256 parity across all 6 engines):
 > - Stdlib Python 1T: `7.95s` (`15.1k docs/s`)
 > - Optimized Python MP (`orjson`, 20 workers): `0.86s` (`140.3k docs/s`, `439 MB` PSS)
-> - **`rschunk` (Rust + Rayon, 20w): `0.32s` (`373.6k docs/s`, `91 MB` PSS)** — `24.8×` vs stdlib 1T and `2.66×` vs `orjson` MP at `4.8×` lower PSS
+> - **`rschunk` (Rust + Rayon, 20w): `0.32s` (`373.6k docs/s`, `91 MB` PSS)** — **`2.66×` faster** than optimized `orjson` multiprocessing with **`79.2%` lower peak PSS** (`24.8×` vs stdlib 1T)
 > - Tuning `RAYON_NUM_THREADS=8` on 340 MB hit **`490k docs/s` (`139 MB/s`, `78.6 MB` PSS)**, beating 20 threads on this hybrid P/E-core CPU
-> - Streaming a 5 GB replicated corpus (17.64M docs) stayed flat at **`100.8 MB` PSS**
+> - Streaming a 5 GB replicated corpus (17.64M docs) stayed flat at **`100.8 MB` peak PSS**
+> - Backed by **58 passing Rust and Python tests** (25 Rust + 33 Python)
+>
+> Caveat: pattern-based redaction only (not comprehensive privacy/compliance protection), and on an I/O-bound 1.02 GB WSL2 9p NTFS run, `orjson` MP finished slightly faster (`41.5s` vs `48.4s`) while `rschunk` used `104 MB` vs `407 MB` PSS.
 >
 > Code, audit notes, methodology, and reproducible benchmarks:
 > https://github.com/awanmh/rschunk
