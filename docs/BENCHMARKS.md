@@ -1,4 +1,4 @@
-# Final Benchmark Report — `rschunk` v0.1.0
+# Benchmarks — `rschunk` v0.1.0
 
 **Environment:** `13th Gen Intel(R) Core(TM) i7-13700H` (20 logical cores: 6 P-cores / 12 HT + 8 E-cores), `7.6 GiB` WSL2 RAM, Linux `6.6.87.2-microsoft-standard-WSL2`, Rust `1.101.0` (`opt-level=3`, `lto="thin"`, `codegen-units=1`, `strip="symbols"`), Python `3.12.3`, `orjson 3.13.0`, `psutil 7.2.2`.
 **Workload:** `chunk_size=160` chars, `overlap=32` chars, `mode="chars"`, `batch_size=4096`, `max_batch_bytes=8,388,608` (8 MiB).
@@ -106,9 +106,9 @@ Exact `147×` scaled document, chunk, and per-category redaction counts verified
 
 ---
 
-## 6. Historical Rust Optimization Comparison (Informative, Non-Current)
+## 6. Prior Revision Comparison
 
-*Reported separately from the v0.1.0 suite above because earlier runs used single cold passes before hardening (`max_batch_bytes`, temp-file atomic rename, collision guard).*
+*Reported separately from the v0.1.0 suite above because earlier runs used single cold passes prior to adding `max_batch_bytes`, atomic temp-file writes, and collision checks.*
 
 | Revision | Small (34 MB) Wall Time | Docs/s | Key Change |
 | --- | ---: | ---: | --- |

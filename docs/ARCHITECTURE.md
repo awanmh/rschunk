@@ -1,6 +1,6 @@
-# Engineering Decisions — `rschunk` v0.1.0
+# Architecture — `rschunk` v0.1.0
 
-This document records the core architectural decisions, trade-offs, and known limitations behind `rschunk`.
+This document describes the core architectural design, trade-offs, and known limitations of `rschunk`.
 
 ## 1. Why Rust?
 
@@ -14,7 +14,7 @@ Preprocessing text for AI/RAG ingestion (JSONL parsing, pattern-based redaction,
 
 Python remains the dominant orchestration language for ML/data pipelines. PyO3 exposes a native extension module (`rschunk._rschunk`) with clean Python exception mapping (`PyValueError`, `PyIOError`) and minimal glue code.
 
-PyO3 is intentionally pinned at `0.25` for v0.1.0 because it provides mature, well-tested `py.allow_threads(...)` GIL-release semantics and supports CPython 3.10–3.13 without introducing unnecessary upgrade churn during release finalization.
+PyO3 is pinned at `0.25` for v0.1.0 because it provides mature, well-tested `py.allow_threads(...)` GIL-release semantics and supports CPython 3.10–3.13 without unnecessary API churn.
 
 ## 3. Why Rayon?
 
@@ -36,7 +36,7 @@ Flushing triggers when **either**:
 
 When a single document exceeds `max_batch_bytes`, it is processed alone as a one-item batch. After oversized records, both `line_buf` and `batch_data` shrink back toward configured bounds so one anomalous line cannot permanently bloat resident memory.
 
-**Honest memory caveat:** Peak memory is bounded by the batch budget *plus* Rayon per-batch output buffers and the size of the largest single record. If a single input document is 500 MB, processing it requires memory proportional to that single document (it is not strictly O(1) for unbounded line lengths).
+**Memory bound:** Peak memory is bounded by the batch budget *plus* Rayon per-batch output buffers and the size of the largest single record. If a single input document is 500 MB, processing it requires memory proportional to that single document (it is not strictly O(1) for unbounded line lengths).
 
 ## 5. Why `Cow` Borrowing & Zero-DOM `serde` Deserialization?
 
@@ -47,7 +47,7 @@ Two subtle details dramatically reduce heap allocations per document:
 3. **`RegexSet` + `Cow<'_, str>` fast path:** Clean documents (~85% of the benchmark corpus) return `Cow::Borrowed(text)` after one `RegexSet` pre-filter scan — zero allocations for redaction. Only matched categories execute `replace_and_count`.
 4. **Borrowed `ChunkRecordRef<'a>`:** Streaming serialization writes chunks straight from `&str` slices without allocating per-chunk `String`s or cloning `doc_id`.
 
-This is **not** strictly "zero-copy end-to-end" (reading into `line_buf`, copying into `batch_data`, handling JSON escapes, redacting matching lines, and writing serialized JSONL output buffers still allocate), and documentation avoids overclaiming zero-copy everywhere.
+This is **not** strictly zero-copy end-to-end (reading into `line_buf`, copying into `batch_data`, handling JSON escapes, redacting matching lines, and writing serialized JSONL output buffers still allocate).
 
 ## 6. Why Atomic Sibling Temp-File Writes?
 
@@ -59,7 +59,7 @@ If parsing fails at line 50,000, writing directly to `output_path` leaves trunca
 
 ## 8. Why PSS Beats Summed RSS for Multiprocessing Comparisons
 
-On Linux `fork()`, worker processes initially share parent interpreter and module pages via copy-on-write (CoW). Summing `rss` across 20 forked processes counts those shared pages up to 20 times, inflating the multiprocessing baseline unfairly (e.g., >1.1 GB RSS vs ~220 MB PSS in our runs). **PSS (Proportional Set Size)** divides shared pages proportionally across processes sharing them, giving a much more accurate picture of true physical memory footprint. We report both PSS and RSS for full transparency.
+On Linux `fork()`, worker processes initially share parent interpreter and module pages via copy-on-write (CoW). Summing `rss` across 20 forked processes counts those shared pages up to 20 times, inflating the multiprocessing baseline (e.g., `~2.0–2.8 GB` RSS vs `~307–556 MB` PSS in our 20-worker runs). **PSS (Proportional Set Size)** divides shared pages proportionally across processes sharing them, giving a much more accurate picture of true physical memory footprint. We report both PSS and RSS for full transparency.
 
 ## 9. Known Architectural Limitations
 

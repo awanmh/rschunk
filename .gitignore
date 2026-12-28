@@ -22,6 +22,9 @@ build/
 *.tmp.jsonl
 *.out.jsonl
 
+# Local internal documents (not tracked publicly)
+/internal/
+
 # OS / IDE
 .DS_Store
 Thumbs.db

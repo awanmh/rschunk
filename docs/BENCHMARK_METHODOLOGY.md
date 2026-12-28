@@ -17,7 +17,7 @@
 | **Large** | ~1.0 GB | 3,600,000 | **30× deterministic replication** of Small corpus *(not 3.6M unique documents)*. | NTFS via WSL2 9p (`/mnt/f`) |
 | **Stress** | ~5.0 GB | 17,640,000 | **147× deterministic replication** of Small corpus *(not 17.64M unique documents)*. | NTFS via WSL2 9p (`/mnt/f`) |
 
-**Why `/mnt/f` for Large and Stress?** The host's `C:` drive (which backs the WSL2 virtual disk) had only ~4.85 GB free space, whereas `F:` had ~90.8 GB free. Running Large (1 GB input + 2.1 GB output) and Stress (5 GB input + 10.4 GB output) sequentially on `/mnt/f` with immediate cleanup avoided exhausting host `C:` storage. Throughput on `/mnt/f` reflects 9p filesystem overhead and must **not** be directly compared against ext4 Small/Medium throughput. An optional 10 GB run was skipped for runtime/I/O budget reasons because the 5 GB stress run already exceeds process memory by ~65×.
+**Why `/mnt/f` for Large and Stress?** The host's `C:` drive (which backs the WSL2 virtual disk) had only ~4.85 GB free space, whereas `F:` had ~90.8 GB free. Running Large (1 GB input + 2.1 GB output) and Stress (5 GB input + 10.4 GB output) sequentially on `/mnt/f` with immediate cleanup avoided exhausting host `C:` storage. Throughput on `/mnt/f` reflects 9p filesystem overhead and must **not** be directly compared against ext4 Small/Medium throughput. A 10 GB run was not performed to keep runtime and I/O within practical bounds; the 5 GB stress run already exceeds peak process memory by ~50×.
 
 ## 3. Baseline Matrix (6 Engines)
 
@@ -41,7 +41,7 @@ All six engines enforce identical regex patterns, rule ordering, placeholders, s
   - Stress (5 GB): **1 measured pass** for `rschunk` memory-stability validation across 17.64M documents.
   - CPU scaling sweep (Medium 340 MB, ext4): **5 measured runs** per thread count (`1, 2, 4, 8, 16, 20`).
 - Summary metrics report **median**, **min**, **max**, **stdev**, and **coefficient of variation (CV%)**.
-- Execution runs sequentially on an idle local WSL2 laptop environment; thermal throttling and OS page-cache effects cannot be fully eliminated in a desktop/WSL2 setup and are noted in the final report.
+- Execution runs sequentially on an idle local WSL2 laptop environment; thermal throttling and OS page-cache effects cannot be fully eliminated in a desktop/WSL2 setup and are noted in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## 5. Layer Breakdown Boundaries
 

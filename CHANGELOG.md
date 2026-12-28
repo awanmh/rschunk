@@ -14,7 +14,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - GIL-released PyO3 bindings: `redact_text`, `chunk_text`, `process_batch`, and streaming `process_jsonl_file`.
 - Zero-DOM streaming JSONL parser with custom `Cow`-borrowing visitors (`BorrowedCowStr`, `MaybeBorrowedStr`), contiguous reusable micro-batch arena, and borrowed `ChunkRecordRef` serialization.
 - Dual micro-batch limits (`batch_size` and `max_batch_bytes`) with buffer shrinking after oversized records.
-- Input/output path collision protection (raw path, canonical path, and Unix inode/device check for hardlinks) and atomic sibling temp-file writes with `Drop` cleanup on failure.
+- Input/output path collision protection (raw path, canonical path, and cross-platform hardlink check via `same-file`) and atomic sibling temp-file writes with `Drop` cleanup on failure.
 - Overflow-safe `saturating_add` chunk window calculation.
 - Typed Python wrapper (`python/rschunk/`), `_rschunk.pyi` stub, and PEP 561 `py.typed` marker.
 - Reproducible dataset script (`scripts/prepare_dataset.py`) using public `fancyzhx/ag_news` with deterministic synthetic PII injection.
@@ -22,11 +22,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Multi-size benchmark suite (`benchmarks/run_benchmark.py`) comparing original stdlib Python, optimized `orjson` Python (1T & MP), Rust 1T, and Rust Rayon, plus CPU scaling sweep, layer breakdown, CSV export, and dark-theme charts.
 - Multi-OS GitHub Actions CI (`.github/workflows/ci.yml`) building release wheels, validating `sdist` with `twine check`, and running `pytest` inside clean virtualenvs.
 - PyPI Trusted Publishing OIDC release workflow (`.github/workflows/release.yml`).
-- Engineering audit, methodology, benchmark report, design decisions, interview guide, publication package, and release readiness docs in `docs/`.
+- Architecture, benchmark methodology, and benchmark report docs in `docs/`.
 
 ### Fixed
 
-- Fixed CI failure from commit `f3f308e` where `maturin develop --release` ran without an active virtualenv.
-- Fixed potential data-loss truncation when `input_path` and `output_path` refer to the same file or hardlink.
+- Fixed CI failure where `maturin develop --release` ran without an active virtualenv.
+- Fixed potential data-loss truncation when `input_path` and `output_path` refer to the same file or hardlink (including Windows NTFS via `same-file`).
 - Fixed partial output left behind when `process_jsonl_file` encounters a mid-stream parse or field error.
 - Aligned `ChunkRecord.doc_id` type annotation (`Any`) between `python/rschunk/__init__.py` and `_rschunk.pyi`.

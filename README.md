@@ -45,8 +45,6 @@ Optional extras for development, dataset download, and benchmarking:
 pip install -e ".[dev,benchmark]"
 ```
 
-*(PyPI publication has not been executed yet; see [docs/RELEASE_READINESS.md](docs/RELEASE_READINESS.md).)*
-
 ---
 
 ## 3. Minimal Example
@@ -94,7 +92,7 @@ All functions release the Python GIL during Rust execution (`py.allow_threads`).
 - **`process_batch(texts: list[str], chunk_size: int, overlap: int, mode: Literal["chars", "words"] = "chars") -> list[ChunkRecord]`**
   Processes an in-memory batch in parallel via Rayon. Note: Python `list[str] -> Vec<String>` and `Vec<ChunkRecord> -> list[dict]` conversions occur under the GIL, making `process_jsonl_file` significantly faster for large corpora.
 - **`process_jsonl_file(input_path, output_path, text_field, chunk_size, overlap, mode="chars", id_field=None, batch_size=4096, max_batch_bytes=8_388_608) -> FileProcessSummary`**
-  Streams JSONL input to a sibling temporary file and atomically renames it to `output_path` on success (direct write for non-regular targets such as `/dev/null`). Rejects identical input/output paths (including symlinks and Unix hardlinks) with `ValueError`. Returns `documents_processed`, `chunks_written`, `bytes_read`, `bytes_written`, `redaction_stats`, and `elapsed_seconds`.
+  Streams JSONL input to a sibling temporary file and atomically renames it to `output_path` on success (direct write for non-regular targets such as `/dev/null`). Rejects identical input/output paths (including symlinks and hardlinks) with `ValueError`. Returns `documents_processed`, `chunks_written`, `bytes_read`, `bytes_written`, `redaction_stats`, and `elapsed_seconds`.
   - Set `RAYON_NUM_THREADS` before the first parallel call to tune worker count (e.g., `RAYON_NUM_THREADS=8` peaked fastest on the 20-thread hybrid CPU tested below).
 
 ---
@@ -144,7 +142,7 @@ Rules run in order `JWT → API key → email → IPv4 → phone` so structured 
 | `rschunk` (Rust, 1T) | `0.461s` | `0.449–0.478` | `260,172.2` | `73.81` | `67.8` | `80.7` |
 | **`rschunk` (Rust + Rayon, 20w)** | **`0.321s`** | **`0.290–0.642`** | **`373,635.9`** | **`105.99`** | **`91.1`** | **`102.7`** |
 
-Highlights from the full suite (see [docs/FINAL_BENCHMARK_REPORT.md](docs/FINAL_BENCHMARK_REPORT.md) and [docs/BENCHMARK_METHODOLOGY.md](docs/BENCHMARK_METHODOLOGY.md)):
+Highlights from the full suite (see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [docs/BENCHMARK_METHODOLOGY.md](docs/BENCHMARK_METHODOLOGY.md)):
 - **Small (34 MB, ext4):** `rschunk` 20w is **24.75×** faster than stdlib 1T and **2.66×** faster than optimized 20-worker `orjson` Python MP at **79.2% lower PSS**. All 6 engines produced byte-for-byte identical SHA-256 outputs.
 - **CPU scaling (340 MB replicated, ext4):** Peak throughput occurred at **`RAYON_NUM_THREADS=8`** (`2.449s`, **`490,061 docs/s`**, `139.0 MB/s`, `78.6 MB` PSS), outperforming both 16 threads (`6.293s`) and 20 threads (`3.533s`).
 - **Layer breakdown (34 MB):** Pure-Rust compute-only `39.7 ms` (`3.02M docs/s`); Rust in-memory batch `72.4 ms`; Python `process_batch` `638.8 ms` (`88.7%` FFI object conversion); warm streaming `296.6 ms` (`404.6k docs/s`).
@@ -199,22 +197,20 @@ pytest
 
 ## 11. Supported Platforms
 
-| Platform | Status for v0.1.0 |
-| --- | --- |
-| Linux `x86_64` (CPython 3.12, WSL2 Ubuntu 24.04) | **Verified locally** (build, wheel, `sdist`, `twine check`, `pytest`) |
-| Windows `x64` / macOS `x86_64` & `arm64` / Linux `aarch64` | CI/release workflows configured; **not yet verified on remote runners** |
+| Platform | Python Versions | Status (`v0.1.0`) |
+| --- | --- | --- |
+| Linux `x86_64` | 3.10, 3.12, 3.13 | Verified in CI (plus `sdist` & `twine check`) |
+| Windows `x64` | 3.10, 3.12, 3.13 | Verified in CI |
+| macOS `arm64` | 3.12 | Verified in CI (`3.10`, `3.13` pending runner) |
+| Linux `aarch64` / macOS `x86_64` | — | Release workflow configured (built on tags) |
 
 ---
 
-## 12. Engineering Documentation
+## 12. Documentation
 
-- [docs/FINAL_TECHNICAL_AUDIT.md](docs/FINAL_TECHNICAL_AUDIT.md) — Independent audit findings (P0/P1/P2) and fixes
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Design decisions, memory model, and trade-offs
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Benchmark tables, CPU scaling, layer breakdown, and redaction metrics
 - [docs/BENCHMARK_METHODOLOGY.md](docs/BENCHMARK_METHODOLOGY.md) — Measurement controls, baselines, and caveats
-- [docs/FINAL_BENCHMARK_REPORT.md](docs/FINAL_BENCHMARK_REPORT.md) — Full benchmark tables, CPU sweep, layer breakdown, and redaction metrics
-- [docs/ENGINEERING_DECISIONS.md](docs/ENGINEERING_DECISIONS.md) — Architecture rationale and trade-offs
-- [docs/INTERVIEW_GUIDE.md](docs/INTERVIEW_GUIDE.md) — 24 project-specific engineering interview Q&As
-- [docs/PORTFOLIO_PUBLICATION.md](docs/PORTFOLIO_PUBLICATION.md) — LinkedIn posts and CV bullets
-- [docs/RELEASE_READINESS.md](docs/RELEASE_READINESS.md) — Packaging status and PyPI Trusted Publishing steps
 - [CHANGELOG.md](CHANGELOG.md) — Release history
 
 ---
