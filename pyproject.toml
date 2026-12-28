@@ -1,0 +1,57 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "rschunk"
+version = "0.1.0"
+description = "High-performance Pre-LLM Privacy Sanitizer & Text Chunking Engine built in Rust (PyO3 + Rayon)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "awanmh" }]
+keywords = ["llm", "rag", "pii-redaction", "text-chunking", "rust", "pyo3", "rayon"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Text Processing",
+    "Topic :: Security",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "maturin>=1.7,<2.0",
+    "pytest>=8.0",
+]
+dataset = [
+    "datasets>=2.20",
+]
+benchmark = [
+    "datasets>=2.20",
+    "psutil>=5.9",
+    "matplotlib>=3.8",
+]
+
+[project.urls]
+Homepage = "https://github.com/awanmh/rschunk"
+Repository = "https://github.com/awanmh/rschunk"
+Issues = "https://github.com/awanmh/rschunk/issues"
+
+[tool.maturin]
+python-source = "python"
+module-name = "rschunk._rschunk"
+features = ["extension-module"]
+profile = "release"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-v --tb=short"

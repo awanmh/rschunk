@@ -1,0 +1,36 @@
+[package]
+name = "rschunk"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "High-performance Pre-LLM Privacy Sanitizer and Deterministic Text Chunking Engine for Python, powered by Rust, PyO3, and Rayon."
+license = "MIT"
+repository = "https://github.com/awanmh/rschunk"
+readme = "README.md"
+keywords = ["llm", "rag", "pii", "redaction", "chunking"]
+categories = ["text-processing", "concurrency"]
+
+[lib]
+name = "_rschunk"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+pyo3 = "0.25"
+rayon = "1.10"
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+[dev-dependencies]
+tempfile = "3.14"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

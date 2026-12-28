@@ -1,0 +1,103 @@
+{
+  "environment": {
+    "platform": "Linux-6.6.87.2-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+    "python_version": "3.12.3",
+    "cpu_model": "13th Gen Intel(R) Core(TM) i7-13700H",
+    "cpu_count": 20,
+    "input_file": "/home/xodrax/rschunk_bench/real_corpus.jsonl",
+    "input_size_mb": 34.04,
+    "documents": 120000,
+    "chunks_written": 261711,
+    "chunk_size": 160,
+    "overlap": 32,
+    "mode": "chars",
+    "memory_metric": "pss",
+    "total_redactions": {
+      "email": 15145,
+      "ipv4": 15151,
+      "api_key": 6100,
+      "jwt": 6076,
+      "phone": 9146,
+      "total": 51618
+    }
+  },
+  "parity": {
+    "sample_documents": 2000,
+    "sample_chunks_verified": 4528,
+    "exact_match": true,
+    "full_corpus_totals_match": true
+  },
+  "speedups": {
+    "rust_vs_python_single": 20.05,
+    "rust_vs_python_mp": 5.43,
+    "mp_vs_python_single": 3.69
+  },
+  "results": [
+    {
+      "engine": "python_single",
+      "label": "Pure Python (Single-threaded)",
+      "elapsed_seconds": 5.0301,
+      "subprocess_wall_seconds": 6.1573,
+      "documents_processed": 120000,
+      "chunks_written": 261711,
+      "bytes_read": 35695734,
+      "bytes_written": 70843784,
+      "docs_per_sec": 23856.5,
+      "mb_per_sec": 6.77,
+      "peak_rss_mb": 77.65,
+      "peak_pss_mb": 65.09,
+      "redaction_stats": {
+        "email": 15145,
+        "ipv4": 15151,
+        "api_key": 6100,
+        "jwt": 6076,
+        "phone": 9146,
+        "total": 51618
+      }
+    },
+    {
+      "engine": "python_mp",
+      "label": "Pure Python (Multiprocessing, 20w)",
+      "elapsed_seconds": 1.3626,
+      "subprocess_wall_seconds": 2.097,
+      "documents_processed": 120000,
+      "chunks_written": 261711,
+      "bytes_read": 35695734,
+      "bytes_written": 70843784,
+      "docs_per_sec": 88070.1,
+      "mb_per_sec": 24.98,
+      "peak_rss_mb": 1168.42,
+      "peak_pss_mb": 221.94,
+      "redaction_stats": {
+        "email": 15145,
+        "ipv4": 15151,
+        "api_key": 6100,
+        "jwt": 6076,
+        "phone": 9146,
+        "total": 51618
+      }
+    },
+    {
+      "engine": "rschunk",
+      "label": "rschunk (Rust + PyO3 + Rayon)",
+      "elapsed_seconds": 0.2509,
+      "subprocess_wall_seconds": 1.1887,
+      "documents_processed": 120000,
+      "chunks_written": 261711,
+      "bytes_read": 35695734,
+      "bytes_written": 70843784,
+      "docs_per_sec": 478221.6,
+      "mb_per_sec": 135.66,
+      "peak_rss_mb": 89.54,
+      "peak_pss_mb": 77.33,
+      "redaction_stats": {
+        "email": 15145,
+        "ipv4": 15151,
+        "api_key": 6100,
+        "jwt": 6076,
+        "phone": 9146,
+        "total": 51618
+      }
+    }
+  ]
+}
