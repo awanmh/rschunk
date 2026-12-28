@@ -108,6 +108,6 @@ jobs:
           python -m pip install "twine>=5.0"
           twine check dist/*
       - name: Publish via PyPI Trusted Publishing (OIDC)
-        uses: pypa/gh-action-publish-pypi@release/v1
+        uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist
