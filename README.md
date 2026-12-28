@@ -201,7 +201,7 @@ pytest
 | --- | --- | --- |
 | Linux `x86_64` | 3.10, 3.12, 3.13 | Verified in CI (plus `sdist` & `twine check`) |
 | Windows `x64` | 3.10, 3.12, 3.13 | Verified in CI |
-| macOS `arm64` | 3.12 | Verified in CI (`3.10`, `3.13` pending runner) |
+| macOS `arm64` | 3.10, 3.12 | Verified in CI (`3.12` in CI #3, `3.10` in CI #4) |
 | Linux `aarch64` / macOS `x86_64` | — | Release workflow configured (built on tags) |
 
 ---

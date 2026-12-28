@@ -51,6 +51,12 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         python-version: ["3.10", "3.12", "3.13"]
+        exclude:
+          # Request one macOS arm64 runner per push to avoid hosted-runner capacity cancellations.
+          - os: macos-latest
+            python-version: "3.10"
+          - os: macos-latest
+            python-version: "3.13"
 
     steps:
       - name: Check out repository
