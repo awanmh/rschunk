@@ -136,45 +136,17 @@ Rules run in order `JWT → API key → email → IPv4 → phone` using explicit
 
 ## 7. Benchmark Results
 
-**Hardware & Runtime:** `13th Gen Intel(R) Core(TM) i7-13700H` (20 logical cores), Python `3.12.3`, Rust `1.101.0` (`--release`, thin LTO), Linux WSL2.
-**Small corpus:** 120,000 **unique** articles from [`fancyzhx/ag_news`](https://huggingface.co/datasets/fancyzhx/ag_news) (`34.04 MB`, 15.16% deterministic synthetic PII/secrets, `seed=42`, ext4, median of 10 warm runs).
+On 120,000 **unique** articles from [`fancyzhx/ag_news`](https://huggingface.co/datasets/fancyzhx/ag_news) (`34.04 MB`, 15.16% deterministic synthetic PII/secrets, `seed=42`, ext4; Intel i7-13700H, Python `3.12.3`, Rust `1.101.0`, `orjson 3.13.0`), **`rschunk v0.1.1`** achieved:
 
-### `v0.1.1` Verified Regression Gate (Small 34.04 MB & Medium 340.42 MB, ext4)
+- **Small (`34.04 MB`, 10 runs):** `0.247s` median (**`485,239 docs/s`**), **`2.32×` faster** and **`71.0%` lower peak PSS** (`126.6 MB` vs `437.0 MB`) than 20-worker `orjson` Python multiprocessing (`0.575s`).
+- **Medium (`340.42 MB`, 10× replicated, 3 runs):** `3.119s` median (`384,691 docs/s`), **`2.63×` faster** and **`74.0%` lower peak PSS** (`144.6 MB` vs `555.7 MB`) than 20-worker `orjson` MP (`8.206s`).
+- **Python `process_batch` (`120k` docs):** **`638.8 ms` → `296.5 ms`** (`2.15×` faster from `v0.1.0` to `v0.1.1` via `pyo3::intern!` and PyO3 `0.30.1`).
+- **Parity:** Byte-identical SHA-256 outputs across all 6 engines on both corpora.
+- **Historical `v0.1.0` scaling & I/O limit:** See the full report for the `RAYON_NUM_THREADS=8` scaling peak (`490.1k docs/s`), the I/O-bound `1.02 GB` WSL2 9p NTFS run (`orjson` MP `41.5s` vs `rschunk` `48.4s` at `3.91×` less PSS), and the `5.00 GB` streaming run (`100.8 MB` peak PSS).
 
-All 6 engines matched byte-for-byte SHA-256 (`544d0cd91aad...` on Small, `67c5fea98c12...` on Medium; identical to `v0.1.0`):
+![rschunk v0.1.1 Benchmark Overview](benchmarks/benchmark_overview.png)
 
-| Metric | `v0.1.0` Historical | `v0.1.1` Gate | Notes |
-| --- | ---: | ---: | --- |
-| `rschunk` 20w Small (34.04 MB, 10 runs) | `0.321s` (`91.1 MB` PSS) | **`0.247s`** (`126.6 MB` PSS) | **`485,239 docs/s`**, `2.32×` vs `orjson` MP (`0.575s`, `437.0 MB` PSS) |
-| `rschunk` 1T Small (34.04 MB, 10 runs) | `0.461s` (`67.8 MB` PSS) | **`0.379s`** (`69.4 MB` PSS) | Flat 1T memory |
-| Python `process_batch` (34.04 MB) | `638.8 ms` | **`296.5 ms`** | **`2.15×` faster** (`pyo3::intern!`) |
-| Warm streaming `process_jsonl_file` | `296.6 ms` | **`260.3 ms`** | **`461.0k docs/s`, `130.8 MB/s`** |
-| `rschunk` 20w Medium (340.42 MB, 3 runs) | `3.893s` (`100.3 MB` PSS) | **`3.119s`** (`144.6 MB` PSS) | **`384.7k docs/s`**, `2.63×` vs `orjson` MP (`8.206s`, `555.7 MB` PSS) |
-
-The `~35 MB` 20-worker PSS delta reflects per-thread lazy-DFA caches for the broadened Unicode email and JWT patterns.
-
-### Historical `v0.1.0` Full Matrix (34 MB — includes Large, Stress & CPU Scaling)
-
-*Historical baseline measured on `v0.1.0` prior to `v0.1.1` hardening — charts below visualize this full `v0.1.0` matrix.*
-
-| Engine | Median (s) | Min–Max (s) | Docs/s | MB/s | Peak PSS (MB) | Peak RSS (MB) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Python 1T (stdlib `json` + `re`) | `7.947s` | `7.346–9.288` | `15,099.2` | `4.28` | `69.0` | `81.2` |
-| Python MP (stdlib, 20w) | `1.540s` | `1.393–1.777` | `77,944.1` | `22.11` | `307.3` | `2,046.2` |
-| Python 1T (`orjson` + literal guards) | `2.653s` | `2.536–3.038` | `45,224.8` | `12.83` | `67.5` | `80.5` |
-| Python MP (`orjson`, 20w) | `0.855s` | `0.775–1.163` | `140,270.5` | `39.79` | `438.7` | `2,455.0` |
-| `rschunk` (Rust, 1T) | `0.461s` | `0.449–0.478` | `260,172.2` | `73.81` | `67.8` | `80.7` |
-| **`rschunk` (Rust + Rayon, 20w)** | **`0.321s`** | **`0.290–0.642`** | **`373,635.9`** | **`105.99`** | **`91.1`** | **`102.7`** |
-
-Highlights from the historical `v0.1.0` full suite (see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [docs/BENCHMARK_METHODOLOGY.md](docs/BENCHMARK_METHODOLOGY.md)):
-- **Small (34 MB, ext4):** `rschunk` 20w was **24.75×** faster than stdlib 1T and **2.66×** faster than optimized 20-worker `orjson` Python MP at **79.2% lower PSS**.
-- **CPU scaling (340 MB replicated, ext4, `v0.1.0`):** Peak throughput occurred at **`RAYON_NUM_THREADS=8`** (`2.449s`, **`490,061 docs/s`**, `139.0 MB/s`, `78.6 MB` PSS), outperforming both 16 threads (`6.293s`) and 20 threads (`3.533s`). *(Not re-measured cleanly for `v0.1.1` due to thermal throttling during follow-on laptop runs.)*
-- **Large (1.02 GB replicated, WSL2 9p NTFS, `v0.1.0`):** I/O-bound at `~21–25 MB/s` across all engines (`orjson` MP `41.52s` / `406.6 MB` PSS vs `rschunk` 20w `48.44s` / `104.1 MB` PSS).
-- **Stress (5.00 GB replicated, 17.64M docs, WSL2 9p NTFS, `v0.1.0`):** Completed in `228.27s` with peak **100.8 MB PSS** (`111.0 MB` RSS). *(Not re-run for `v0.1.1`.)*
-
-![End-to-End 6-Engine Benchmark](benchmarks/benchmark_chart.png)
-
-![Memory Scaling & 5 GB Live Timeline](benchmarks/memory_scaling.png)
+*SVG version: [benchmarks/benchmark_overview.svg](benchmarks/benchmark_overview.svg). For full tables, layer breakdown, historical `v0.1.0` scaling, and methodology, see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [docs/BENCHMARK_METHODOLOGY.md](docs/BENCHMARK_METHODOLOGY.md).*
 
 ---
 
@@ -189,6 +161,9 @@ python benchmarks/eval_redaction.py
 
 # Multi-size benchmark suite (pass --scratch-large on a fast drive with >=20 GB free)
 python benchmarks/run_benchmark.py --input data/real_corpus.jsonl --scratch-large /path/to/scratch
+
+# Regenerate editorial benchmark overview & full report (requires matplotlib + numpy)
+python benchmarks/build_editorial_benchmarks.py
 
 # Rust & Python verification
 cargo fmt --check

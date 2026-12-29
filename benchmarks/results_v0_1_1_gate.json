@@ -1,0 +1,175 @@
+{
+  "version": "0.1.1",
+  "purpose": "Verified v0.1.1 remediation regression gate (ext4) persisted from the benchmark suite output for reproducible visualization generation.",
+  "environment": {
+    "platform": "Linux-6.6.87.2-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+    "python_version": "3.12.3",
+    "rustc_version": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+    "orjson_version": "3.13.0",
+    "cpu_model": "13th Gen Intel(R) Core(TM) i7-13700H",
+    "cpu_count": 20,
+    "total_ram_gb": 7.62,
+    "rust_release_profile": "opt-level=3, lto=thin, codegen-units=1, strip=symbols",
+    "chunk_size": 160,
+    "overlap": 32,
+    "mode": "chars",
+    "batch_size": 4096,
+    "max_batch_bytes": 8388608
+  },
+  "datasets": {
+    "small": {
+      "description": "120,000 unique AG News train docs with 15.16% deterministic synthetic PII/secrets (seed=42)",
+      "replicated": false,
+      "filesystem": "ext4 (WSL2)",
+      "input_size_mb": 34.04,
+      "documents": 120000,
+      "runs": 10,
+      "reference_sha256": "544d0cd91aad1900e7df17f28029a71dd1e80eccb5f669e418aa8c525ef3429d",
+      "byte_identical_all_engines": true,
+      "results": [
+        {
+          "engine": "python_single",
+          "label": "Python 1T (stdlib)",
+          "median_seconds": 4.6006,
+          "docs_per_sec": 26083.3,
+          "peak_pss_mb": 66.9,
+          "peak_rss_mb": 79.5,
+          "cv_percent": 7.05
+        },
+        {
+          "engine": "python_mp",
+          "label": "Python MP (stdlib, 20w)",
+          "median_seconds": 1.1307,
+          "docs_per_sec": 106123.8,
+          "peak_pss_mb": 322.2,
+          "peak_rss_mb": 2004.2,
+          "cv_percent": 6.4
+        },
+        {
+          "engine": "python_opt_single",
+          "label": "Python 1T (orjson)",
+          "median_seconds": 1.8443,
+          "docs_per_sec": 65066.7,
+          "peak_pss_mb": 67.5,
+          "peak_rss_mb": 80.3,
+          "cv_percent": 7.52
+        },
+        {
+          "engine": "python_opt_mp",
+          "label": "Python MP (orjson, 20w)",
+          "median_seconds": 0.5746,
+          "docs_per_sec": 208822.4,
+          "peak_pss_mb": 437.0,
+          "peak_rss_mb": 2412.4,
+          "cv_percent": 5.16
+        },
+        {
+          "engine": "rschunk_1t",
+          "label": "rschunk (Rust, 1T)",
+          "median_seconds": 0.3795,
+          "docs_per_sec": 316243.8,
+          "peak_pss_mb": 69.4,
+          "peak_rss_mb": 82.8,
+          "cv_percent": 10.71
+        },
+        {
+          "engine": "rschunk",
+          "label": "rschunk (Rayon, 20w)",
+          "median_seconds": 0.2473,
+          "docs_per_sec": 485239.1,
+          "peak_pss_mb": 126.6,
+          "peak_rss_mb": 138.8,
+          "cv_percent": 7.52
+        }
+      ],
+      "speedup_vs_python_opt_mp": 2.32,
+      "pss_reduction_pct_vs_python_opt_mp": 71.0
+    },
+    "medium": {
+      "description": "10x deterministic replication of small AG News corpus (1,200,000 docs; NOT unique docs)",
+      "replicated": true,
+      "filesystem": "ext4 (WSL2)",
+      "input_size_mb": 340.42,
+      "documents": 1200000,
+      "runs": 3,
+      "reference_sha256": "67c5fea98c1243994cfffd4a6da7b82ce64c82d568674f12a7c72b2e84607e43",
+      "byte_identical_all_engines": true,
+      "results": [
+        {
+          "engine": "python_single",
+          "label": "Python 1T (stdlib)",
+          "median_seconds": 68.969,
+          "docs_per_sec": 17399.2,
+          "peak_pss_mb": 69.2,
+          "peak_rss_mb": 82.1
+        },
+        {
+          "engine": "python_mp",
+          "label": "Python MP (stdlib, 20w)",
+          "median_seconds": 14.218,
+          "docs_per_sec": 84402.7,
+          "peak_pss_mb": 361.0,
+          "peak_rss_mb": 2116.8
+        },
+        {
+          "engine": "python_opt_single",
+          "label": "Python 1T (orjson)",
+          "median_seconds": 21.144,
+          "docs_per_sec": 56753.0,
+          "peak_pss_mb": 66.9,
+          "peak_rss_mb": 79.6
+        },
+        {
+          "engine": "python_opt_mp",
+          "label": "Python MP (orjson, 20w)",
+          "median_seconds": 8.206,
+          "docs_per_sec": 146242.8,
+          "peak_pss_mb": 555.7,
+          "peak_rss_mb": 2837.7
+        },
+        {
+          "engine": "rschunk_1t",
+          "label": "rschunk (Rust, 1T)",
+          "median_seconds": 3.896,
+          "docs_per_sec": 307979.9,
+          "peak_pss_mb": 69.4,
+          "peak_rss_mb": 82.4
+        },
+        {
+          "engine": "rschunk",
+          "label": "rschunk (Rayon, 20w)",
+          "median_seconds": 3.119,
+          "docs_per_sec": 384691.3,
+          "peak_pss_mb": 144.6
+        }
+      ],
+      "speedup_vs_python_opt_mp": 2.63,
+      "pss_reduction_pct_vs_python_opt_mp": 74.0
+    }
+  },
+  "layer_breakdown_small": {
+    "rust_compute_only_ms": 37.9,
+    "rust_in_memory_batch_ms": 62.8,
+    "warm_streaming_ms": 260.3,
+    "python_process_batch_ms": 296.5
+  },
+  "historical_v0_1_0_redaction_eval": {
+    "corpus_size": 31,
+    "note": "Historical 31-case synthetic evaluation recorded before v0.1.1 expanded the corpus to 44 cases. These two corpora are not strictly equivalent.",
+    "micro_f1": 0.9643,
+    "per_category_f1": {
+      "jwt": 1.0,
+      "api_key": 1.0,
+      "email": 1.0,
+      "ipv4": 0.9333,
+      "phone": 0.9091
+    }
+  },
+  "verification": {
+    "rust_tests_passed": 32,
+    "python_tests_passed": 40,
+    "total_tests_passed": 72,
+    "large_stress_rerun": false,
+    "cpu_scaling_note": "Follow-on v0.1.1 Medium CPU scaling sweep experienced thermal throttling and is excluded; historical v0.1.0 sweep is shown in results.json."
+  }
+}

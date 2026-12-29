@@ -2,7 +2,11 @@
 
 **Environment:** `13th Gen Intel(R) Core(TM) i7-13700H` (20 logical cores: 6 P-cores / 12 HT + 8 E-cores), `7.6 GiB` WSL2 RAM, Linux `6.6.87.2-microsoft-standard-WSL2`, Rust `1.101.0` (`opt-level=3`, `lto="thin"`, `codegen-units=1`, `strip="symbols"`), Python `3.12.3`, `orjson 3.13.0`, `psutil 7.2.2`.
 **Workload:** `chunk_size=160` chars, `overlap=32` chars, `mode="chars"`, `batch_size=4096`, `max_batch_bytes=8,388,608` (8 MiB).
-**Raw artifacts:** [`benchmarks/results.json`](../benchmarks/results.json) and [`benchmarks/results.csv`](../benchmarks/results.csv) contain the **historical `v0.1.0` full matrix** (Small/Medium/Large/Stress/CPU scaling). [`benchmarks/redaction_eval.json`](../benchmarks/redaction_eval.json) contains the **`v0.1.1` 44-case synthetic regression evaluation**.
+**Raw artifacts:** [`benchmarks/results.json`](../benchmarks/results.json) and [`benchmarks/results.csv`](../benchmarks/results.csv) contain the **historical `v0.1.0` full matrix** (Small/Medium/Large/Stress/CPU scaling). [`benchmarks/results_v0_1_1_gate.json`](../benchmarks/results_v0_1_1_gate.json) stores the **verified `v0.1.1` regression gate** (Small & Medium, ext4). [`benchmarks/redaction_eval.json`](../benchmarks/redaction_eval.json) contains the **`v0.1.1` 44-case synthetic regression evaluation**.
+
+![rschunk Complete Technical Benchmark Report](../benchmarks/benchmark_full.png)
+
+*Vector version: [`benchmarks/benchmark_full.svg`](../benchmarks/benchmark_full.svg) · LinkedIn overview (`v0.1.1` only): [`benchmarks/benchmark_overview.png`](../benchmarks/benchmark_overview.png) ([SVG](../benchmarks/benchmark_overview.svg)).*
 
 > [!NOTE]
 > Sections 1–6 report **historical `v0.1.0` measurements** (including 1.02 GB, 5.00 GB, and the `RAYON_NUM_THREADS` scaling sweep). Section 8 reports the **`v0.1.1` remediation regression gate** (Small 34.04 MB & Medium 340.42 MB only; Large/Stress were **not** re-run for `v0.1.1`).
@@ -134,7 +138,7 @@ Exact `147×` scaled document, chunk, and per-category redaction counts verified
 | `phone` | 5 | 0 | 1 | `1.0000` | `0.8333` | `0.9091` |
 | **Micro-average** | **27** | **1** | **1** | **`0.9643`** | **`0.9643`** | **`0.9643`** |
 
-**Current `v0.1.1` (`44` synthetic regression cases in `benchmarks/redaction_eval.json`):** micro-averaged Precision **`1.0000`**, Recall **`0.9767`**, F1 **`0.9882`** (`TP=42`, `FP=0`, `FN=1` — unformatted domestic 10-digit `4155550199` intentionally excluded to avoid numeric false positives in prose). Per-category F1: `jwt`, `api_key`, `email`, and `ipv4` = `1.0000`; `phone` = `0.9333` (`TP=7, FP=0, FN=1`). The earlier `1.2.3.4.5` IPv4 false positive is fixed by explicit dotted-digit boundary checks. *(Measures supported pattern-based detection on synthetic examples only — not real-world PII coverage.)*
+**Current `v0.1.1` (`44` synthetic regression cases in `benchmarks/redaction_eval.json`):** micro-averaged Precision **`1.0000`**, Recall **`0.9767`**, F1 **`0.9882`** (`TP=42`, `FP=0`, `FN=1` — unformatted domestic 10-digit `4155550199` intentionally excluded to avoid numeric false positives in prose). Per-category F1: `jwt`, `api_key`, `email`, and `ipv4` = `1.0000`; `phone` = `0.9333` (`TP=7, FP=0, FN=1`). The earlier `1.2.3.4.5` IPv4 false positive is fixed by explicit dotted-digit boundary checks. *(Note: the historical 31-case and current 44-case sets are **different synthetic corpora and not strictly equivalent** comparisons. Both measure supported pattern-based detection on synthetic examples only — not real-world PII coverage.)*
 
 ---
 
@@ -152,3 +156,16 @@ Measured on the exact same `fancyzhx/ag_news` corpus after upgrading to `pyo3 0.
 | `rschunk` 1T median (PSS) | `0.461s` (`67.8 MB`) | **`0.379s`** (`69.4 MB`) | Faster with flat 1T memory |
 
 On Medium (340.42 MB, 3 runs, ext4): `rschunk` 20w **`3.119s`** (`384.7k docs/s`, `144.6 MB` PSS) vs `orjson` MP `8.206s` (`555.7 MB` PSS) — **`2.63×` faster at `74.0%` lower PSS**. The `~35 MB` PSS increase on 20-worker runs comes from per-thread lazy-DFA caches for the broadened Latin-extended email and JWT patterns. *(Note: the aggregate batch output budget `4 × max_batch_bytes` added right before tagging `v0.1.1` only affects high-amplification batches; normal prose batches at `chunk_size=160, overlap=32` average ~3.5 MiB estimated output per 4,096-doc batch, well below the 32 MiB threshold.)*
+
+---
+
+## 9. Reproducing the Visualizations
+
+The editorial figures (`benchmark_overview.{png,svg}` and `benchmark_full.{png,svg}`) are generated purely from the versioned JSON files committed in `benchmarks/` — no dataset download, credentials, or benchmark rerun is required.
+
+`matplotlib` and `numpy` are optional visualization dependencies (not runtime dependencies of `rschunk`):
+
+```bash
+pip install matplotlib numpy
+python benchmarks/build_editorial_benchmarks.py
+```
