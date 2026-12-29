@@ -6,7 +6,7 @@
 
 ![rschunk Complete Technical Benchmark Report](../benchmarks/benchmark_full.png)
 
-*Vector version: [`benchmarks/benchmark_full.svg`](../benchmarks/benchmark_full.svg) · LinkedIn overview (`v0.1.1` only): [`benchmarks/benchmark_overview.png`](../benchmarks/benchmark_overview.png) ([SVG](../benchmarks/benchmark_overview.svg)).*
+*Vector version: [`benchmarks/benchmark_full.svg`](../benchmarks/benchmark_full.svg) · LinkedIn overview (`v0.1.1` only): [`benchmarks/benchmark_overview.png`](../benchmarks/benchmark_overview.png) ([SVG](../benchmarks/benchmark_overview.svg)) · Batch-size break-even & FFI study: [`docs/BATCH_SCALING.md`](BATCH_SCALING.md).*
 
 > [!NOTE]
 > Sections 1–6 report **historical `v0.1.0` measurements** (including 1.02 GB, 5.00 GB, and the `RAYON_NUM_THREADS` scaling sweep). Section 8 reports the **`v0.1.1` remediation regression gate** (Small 34.04 MB & Medium 340.42 MB only; Large/Stress were **not** re-run for `v0.1.1`).
