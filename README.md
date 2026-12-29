@@ -1,4 +1,4 @@
-# rschunk
+<h1><img src="assets/logo.png" alt="Ferris, the Rust community mascot" width="104" align="absmiddle" />&nbsp;&nbsp;rschunk</h1>
 
 [![CI](https://github.com/awanmh/rschunk/actions/workflows/ci.yml/badge.svg)](https://github.com/awanmh/rschunk/actions/workflows/ci.yml)
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org/)
@@ -221,3 +221,5 @@ pytest
 Contributions addressing verified bugs, documentation accuracy, or CI/platform fixes are welcome via pull request. Please run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and `pytest` before submitting.
 
 Licensed under the [MIT License](LICENSE).
+
+Mascot artwork: *Ferris the Crab* by Karen Rustad Tölva ([rustacean.net](https://rustacean.net/)), released under [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) (public domain). Used as an unofficial Rust community mascot; `rschunk` is not affiliated with the official Rust Project.

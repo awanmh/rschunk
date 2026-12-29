@@ -11,6 +11,7 @@ Reads versioned repository artifacts only:
 Exports:
   - benchmarks/benchmark_overview.png & .svg  (4:5 portrait, 2400x3000 px, v0.1.1 only)
   - benchmarks/benchmark_full.png & .svg      (technical report, v0.1.1 + historical v0.1.0)
+  - assets/social-preview.png                 (GitHub social preview, 1280x640 px)
 
 Usage:
     python benchmarks/build_editorial_benchmarks.py
@@ -22,11 +23,15 @@ import json
 from pathlib import Path
 
 import matplotlib as mpl
+import matplotlib.image as mpimg
 import matplotlib.lines as mlines
 import matplotlib.pyplot as plt
 import numpy as np
+from PIL import Image
 
 BENCH = Path(__file__).resolve().parent
+ASSETS = BENCH.parent / "assets"
+LOGO_PATH = ASSETS / "logo.png"
 
 # --- Load versioned benchmark artifacts ---
 res_v010 = json.loads((BENCH / "results.json").read_text(encoding="utf-8"))
@@ -124,6 +129,25 @@ def vline(
     )
 
 
+def add_mascot(
+    fig: plt.Figure,
+    right_x: float,
+    center_y: float,
+    width_frac: float,
+) -> None:
+    """Place transparent Ferris mascot from assets/logo.png with preserved aspect ratio."""
+    logo = mpimg.imread(LOGO_PATH)
+    lh, lw = logo.shape[:2]
+    fig_w, fig_h = fig.get_size_inches()
+    height_frac = width_frac * (lh / lw) * (fig_w / fig_h)
+    ax_logo = fig.add_axes(
+        [right_x - width_frac, center_y - height_frac / 2.0, width_frac, height_frac]
+    )
+    ax_logo.set_facecolor("none")
+    ax_logo.imshow(logo, interpolation="lanczos")
+    ax_logo.axis("off")
+
+
 # =============================================================================
 # DELIVERABLE A — LINKEDIN BENCHMARK OVERVIEW (4:5 PORTRAIT, v0.1.1 ONLY)
 # =============================================================================
@@ -157,7 +181,7 @@ def build_overview() -> None:
     hline(fig, 0.968, 0.055, 0.945, color=INK, lw=1.7)
     hline(fig, 0.968, 0.055, 0.165, color=RUST, lw=2.8)
 
-    # Header
+    # Header + top-right Ferris mascot (~8.2% of canvas width)
     fig.text(
         0.055, 0.938,
         "rschunk v0.1.1 — Benchmark Overview",
@@ -168,6 +192,7 @@ def build_overview() -> None:
         "End-to-end JSONL preprocessing (parse, redact, chunk)  ·  Rust (PyO3 + Rayon) vs Python",
         fontsize=10.6, color=MUTED, va="center",
     )
+    add_mascot(fig, right_x=0.945, center_y=0.927, width_frac=0.082)
     hline(fig, 0.888, 0.055, 0.945, color=RULE, lw=0.9)
 
     # -------------------------------------------------------------------------
@@ -440,14 +465,16 @@ def build_full() -> None:
     )
 
     for x, col, lbl in [
-        (0.680, RUST, "rschunk v0.1.1"),
-        (0.790, GRAY_SOFT, "v0.1.0 (historical)"),
-        (0.900, GRAY_DARK, "Python v0.1.1"),
+        (0.588, RUST, "rschunk v0.1.1"),
+        (0.688, GRAY_SOFT, "v0.1.0 (historical)"),
+        (0.800, GRAY_DARK, "Python v0.1.1"),
     ]:
         fig.patches.append(
-            mpl.patches.Rectangle((x, 0.9552), 0.010, 0.0075, transform=fig.transFigure, facecolor=col, edgecolor="none")
+            mpl.patches.Rectangle((x, 0.9552), 0.009, 0.0072, transform=fig.transFigure, facecolor=col, edgecolor="none")
         )
-        fig.text(x + 0.013, 0.959, lbl, fontsize=7.8, color=BODY, va="center")
+        fig.text(x + 0.012, 0.959, lbl, fontsize=7.5, color=BODY, va="center")
+
+    add_mascot(fig, right_x=0.958, center_y=0.944, width_frac=0.072)
 
     hline(fig, 0.909, 0.042, 0.958, color=RULE, lw=0.9)
     for ry in (0.716, 0.514, 0.312):
@@ -770,9 +797,55 @@ def build_full() -> None:
     print(f"FULL_SVG: {out_svg.name} ({out_svg.stat().st_size:,} bytes)")
 
 
+# =============================================================================
+# DELIVERABLE C — GITHUB SOCIAL PREVIEW (1280x640 px)
+# =============================================================================
+def build_social_preview() -> None:
+    # 12.8 x 6.4 in @ 100 DPI -> exact 1280 x 640 px
+    fig = plt.figure(figsize=(12.8, 6.4), dpi=100, facecolor=BG)
+
+    # Restrained editorial top hairline matching benchmark identity
+    hline(fig, 0.935, 0.065, 0.935, color=INK, lw=1.6)
+    hline(fig, 0.935, 0.065, 0.195, color=RUST, lw=2.8)
+
+    fig.text(
+        0.5, 0.425,
+        "rschunk",
+        fontsize=58, fontweight="bold", color=INK, ha="center", va="center",
+    )
+    fig.text(
+        0.5, 0.295,
+        "Fast text preprocessing, powered by Rust.",
+        fontsize=20, color=BODY, ha="center", va="center",
+    )
+    fig.text(
+        0.5, 0.165,
+        "pip install rschunk",
+        fontsize=15.5, fontfamily=["Consolas", "Cascadia Mono", "DejaVu Sans Mono"],
+        color=RUST, ha="center", va="center",
+    )
+
+    out_png = ASSETS / "social-preview.png"
+    fig.savefig(out_png, dpi=100, facecolor=BG)
+    plt.close(fig)
+
+    # Composite Ferris with Pillow LANCZOS resampling (avoids Matplotlib 100-DPI alpha aliasing)
+    canvas = Image.open(out_png).convert("RGBA")
+    logo = Image.open(LOGO_PATH).convert("RGBA")
+    target_w = 276
+    target_h = round(target_w * logo.height / logo.width)
+    logo_r = logo.resize((target_w, target_h), Image.Resampling.LANCZOS)
+    px = (canvas.width - target_w) // 2
+    py = 104
+    canvas.alpha_composite(logo_r, (px, py))
+    canvas.convert("RGB").save(out_png, optimize=True)
+    print(f"SOCIAL_PNG: {out_png.name} ({out_png.stat().st_size:,} bytes)")
+
+
 def main() -> None:
     build_overview()
     build_full()
+    build_social_preview()
 
 
 if __name__ == "__main__":
